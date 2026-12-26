@@ -587,13 +587,15 @@
   // ── Bucket harvester: one GitHub search per 100 items ───────────────
   // The 5 relationship buckets split a person's involvement with no overlap,
   // so loading them gives every item exactly once, already labelled.
-  // "Created" loads PRs and issues in ONE combined search (author:login) to save a call.
+  // "Created" is loaded as two lists (PRs, issues) so both totals come free
+  // (avoids extra count queries on accounts with >100 created items).
   // scopes = [null] normally; for accounts hidden from GitHub search it is a
   // list of repository groups, and every bucket query runs inside each group.
   function makeHarvesters(login, scopes = [null]) {
     const list = [];
     for (const make of [
-      (pre, set) => new BucketHarvester("created", `${pre}author:${login}`, null, set),
+      (pre, set) => new BucketHarvester("created", `${pre}author:${login} is:pr`, "pr", set),
+      (pre, set) => new BucketHarvester("created", `${pre}author:${login} is:issue`, "issue", set),
       ...REL_ORDER.slice(1).map((b) => (pre, set) => new BucketHarvester(b, `${pre}${bucketExpr(b, login)}`, null, set)),
     ]) {
       for (const scope of scopes) {
@@ -680,7 +682,6 @@
     armedFocusId: null,        // focus mode queued on the landing page before search
     focusFetchDone: false,     // true once the targeted focus mode query finishes
     focusPrefetchLabel: "",    // active focus mode name shown during fresh prefetch
-    focusStrict: false,        // true when only the focused preset query ran (full history deferred)
     fatal: false,
   };
 
@@ -702,7 +703,6 @@
     sync: $("sync"),
     streamText: $("stream-text"),
     streamProgressFill: $("stream-progress-fill"),
-    btnLoadFull: $("btn-load-full"),
     btnSyncToken: $("btn-sync-token"),
 
     btnToken: $("btn-token"),
@@ -999,7 +999,6 @@
       activeFocusId: focusMode && focusMode.id !== "__current" ? focusMode.id : opts.preserveFilters ? state.activeFocusId : null,
       focusFetchDone: false,
       focusPrefetchLabel: focusMode ? focusMode.name : "",
-      focusStrict: false,
       syncing: true,
       currentPage: 1,
     });
@@ -1204,29 +1203,18 @@
   }
 
   async function runHarvest(gen, snap, isStale, focusMode = null) {
-    // 0. Strict Focus Mode: run ONLY the focused preset's exact live query (1–2 calls total!)
-    //    and defer the 5 background bucket harvesters until the user asks for full history.
+    // 0. If a Focus Mode or active filter is set on a fresh run, fetch its matching live items FIRST
+    //    so the user sees exact fresh results immediately, then continue loading the full history
+    //    automatically in the background (no manual "Load full history" click ever needed).
     state.syncing = true;
-    const isStrictFocus = Boolean(focusMode && hasFocusFilter(focusMode) && state.freshRun);
-    if (isStrictFocus) {
+    let didReviews = false;
+    if (focusMode && hasFocusFilter(focusMode) && state.freshRun) {
       await runFocusPrefetch(focusMode, isStale);
       if (isStale()) return;
-      state.focusStrict = true;
-      state.syncing = false;
-      state.listReady = true;
-      state.freshRun = false;
-      state.lastFreshAt = Date.now();
-      dom.btnSearch.disabled = false;
-      dom.btnSearch.textContent = "Track";
-      renderAll();
-      return;
+      if (focusMode.filters.status === "open" || focusMode.filters.status === "draft") didReviews = true;
     }
 
-    await runFullBuckets(gen, snap, isStale);
-  }
-
-  async function runFullBuckets(gen, snap, isStale) {
-    // 1. First 100 of every bucket: the newest list + exact bucket totals (5 calls total)
+    // 1. First 100 of every bucket: the newest list + exact bucket totals
     await Promise.all(state.harvesters.map((h) => firstPages(h, snap, isStale)));
     if (isStale()) return;
     state.syncing = false;
@@ -1237,18 +1225,19 @@
     loadExtraCounts(gen);
     renderAll();
     // Review decisions + latest activity: smart check uses Core API for 1–2 open PRs (0 search calls)
-    const createdHarvestersDone = state.harvesters.filter((h) => h.bucket === "created").every((h) => h.done);
+    const prHarvestersDone = state.harvesters.filter((h) => h.kind === "pr").every((h) => h.done);
     const hasOpenCreatedPr = Array.from(state.itemsMap.values()).some((i) => i.kind === "pr" && i.bucket === "created" && (i.status === "open" || i.status === "draft"));
-    if (!createdHarvestersDone || hasOpenCreatedPr) {
-      loadReviewStates(isStale, { strictKnown: createdHarvestersDone }).then(() => {
+    if (!didReviews && (!prHarvestersDone || hasOpenCreatedPr)) {
+      loadReviewStates(isStale, { strictKnown: prHarvestersDone }).then(() => {
         if (isStale()) return;
         scheduleSnapshot();
         renderAll();
       });
       loadLatestActivity(isStale);
     }
+    const issueHarvestersDone = state.harvesters.filter((h) => h.kind === "issue").every((h) => h.done);
     const hasOpenIssue = Array.from(state.itemsMap.values()).some((i) => i.kind === "issue" && i.status === "open");
-    if (!createdHarvestersDone || hasOpenIssue) {
+    if (!issueHarvestersDone || hasOpenIssue) {
       loadLinkedPrs(isStale);
     }
 
@@ -1278,25 +1267,6 @@
     }
     flushSnapshotNow();
     renderAll();
-  }
-
-  // Seamlessly expand a strict Focus Mode view to full lifetime history without wiping loaded items
-  async function resumeFullHistory() {
-    if (!state.login || !state.focusStrict) return;
-    const gen = state.gen;
-    const isStale = () => gen !== state.gen;
-    state.focusStrict = false;
-    state.syncing = true;
-    state.harvesters = makeHarvesters(state.login, state.scopes || [null]);
-    renderAll();
-    try {
-      await runFullBuckets(gen, null, isStale);
-    } catch (err) {
-      if (isStale() || err.cancelled) return;
-      state.harvestError = err.message;
-      state.syncing = false;
-      renderAll();
-    }
   }
 
   function scopedQueries(q) {
@@ -1763,17 +1733,18 @@
     return it.bucket === h.bucket && (!h.kind || it.kind === h.kind) && (!h.scope || h.scope.has(it.repo.toLowerCase()));
   }
 
-  // Totals = sum over every harvester of the same bucket (one per repo group)
+  // Totals = sum over every harvester of the same kind (one per repo group)
   function recomputeCounts() {
     const groups = new Map();
     for (const h of state.harvesters) {
-      const key = h.bucket;
+      const key = h.kind === "pr" ? "prs" : h.kind === "issue" ? "issues" : h.bucket;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(h);
     }
     for (const [key, hs] of groups) {
       if (hs.every((h) => h.total !== null)) state.counts[key] = hs.reduce((n, h) => n + h.total, 0);
     }
+    if (state.counts.prs !== undefined && state.counts.issues !== undefined) state.counts.created = state.counts.prs + state.counts.issues;
   }
 
   function bucketLoaded(h) {
@@ -1803,31 +1774,24 @@
   // When every item they created is loaded, PR/issue numbers need no extra search
   function deriveCreatedCounts() {
     const mine = Array.from(state.itemsMap.values()).filter((i) => i.bucket === "created");
-    const createdDone = state.harvesters.filter((h) => h.bucket === "created").every((h) => h.done);
-    if (createdDone || (state.counts.created !== undefined && mine.length >= state.counts.created)) {
-      const prs = mine.filter((i) => i.kind === "pr");
-      const issues = mine.filter((i) => i.kind === "issue");
-      state.counts.prs = prs.length;
-      state.counts.merged = prs.filter((i) => i.status === "merged").length;
-      state.counts.issues = issues.length;
-      state.counts.openIssues = issues.filter((i) => i.status === "open").length;
+    const allDone = (kind) => state.harvesters.filter((h) => h.kind === kind).every((h) => h.done);
+    if (allDone("pr") || mine.filter((i) => i.kind === "pr").length >= (state.counts.prs ?? Infinity)) {
+      state.counts.merged = mine.filter((i) => i.kind === "pr" && i.status === "merged").length;
+    }
+    if (allDone("issue") || mine.filter((i) => i.kind === "issue").length >= (state.counts.issues ?? Infinity)) {
+      state.counts.openIssues = mine.filter((i) => i.kind === "issue" && i.status === "open").length;
     }
     renderOverview();
   }
 
-  // Background counts that need their own search (only when created bucket > 100 items)
+  // Background counts that need their own search
   function loadExtraCounts(gen) {
     const u = state.login;
     const isStale = () => gen !== state.gen;
     const jobs = {};
     if (state.scopes) return; // account hidden from search: numbers come from the loaded list
-    const createdDone = state.harvesters.filter((h) => h.bucket === "created").every((h) => h.done);
-    if (!createdDone) {
-      jobs.prs = [`author:${u} is:pr`, 2];
-      jobs.issues = [`author:${u} is:issue`, 2];
-      jobs.merged = [`author:${u} is:pr is:merged`, 2];
-      jobs.openIssues = [`author:${u} is:issue is:open`, 2];
-    }
+    if (!state.harvesters[0].done) jobs.merged = [`author:${u} is:pr is:merged`, 2];
+    if (!state.harvesters[1].done) jobs.openIssues = [`author:${u} is:issue is:open`, 2];
     for (const [key, [q, priority]] of Object.entries(jobs)) {
       countQuery(q, priority, isStale)
         .then((n) => {
@@ -1921,20 +1885,6 @@
   }
 
   function renderOverview() {
-    if (state.focusStrict) {
-      const f = state.filters;
-      const items = getFilteredItems();
-      const dash = "—";
-      dom.statTotal.textContent = dash;
-      dom.statTotalSub.textContent = "Focus view active";
-      dom.statPrs.textContent = f.kind === "pr" && f.role === "created" ? fmt(items.length) : dash;
-      dom.statPrsSub.textContent = f.kind === "pr" && f.role === "created" ? `${f.status === "all" ? "in focus" : `${f.status} · in focus`}` : "click to load all";
-      dom.statIssues.textContent = f.kind === "issue" && f.role === "created" ? fmt(items.length) : dash;
-      dom.statIssuesSub.textContent = f.kind === "issue" && f.role === "created" ? `${f.status === "all" ? "in focus" : `${f.status} · in focus`}` : "click to load all";
-      dom.statReviews.textContent = f.role === "reviewed" ? fmt(items.length) : dash;
-      dom.statComments.textContent = f.role === "commented" ? fmt(items.length) : dash;
-      return;
-    }
     const range = typeof rangeBounds === "function" ? rangeBounds() : null;
     if (range || state.harvestDone) {
       // Same source as the list, so every number on the page agrees
@@ -1983,7 +1933,6 @@
     const L = limits.search;
     const waitingLimit = L.remaining === 0 && L.queue.length > 0 && L.reset > Date.now();
     const hasToken = Boolean(getUserToken());
-    if (dom.btnLoadFull) dom.btnLoadFull.hidden = !state.focusStrict;
     if (dom.btnSyncToken) dom.btnSyncToken.hidden = !(waitingLimit && !hasToken);
     if (waitingLimit) {
       const secs = Math.max(1, Math.ceil((L.reset - Date.now()) / 1000));
@@ -1994,11 +1943,6 @@
           : `Waiting for GitHub search limit · resumes in ${secs}s`,
         pct
       );
-    }
-    if (state.focusStrict) {
-      const at = state.lastFreshAt ? new Date(state.lastFreshAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-      const label = state.focusPrefetchLabel || "Focus view";
-      return setBanner(`Fresh ${label} · ${fmt(loaded)} item${loaded === 1 ? "" : "s"}${at ? ` · updated ${at}` : ""}`, 100, "done");
     }
     if (state.freshRun && state.focusPrefetchLabel && !state.focusFetchDone) {
       return setBanner(`Fresh reload · fetching ${state.focusPrefetchLabel} from GitHub…`, 18);
@@ -2340,7 +2284,6 @@
   dom.clearFilters.addEventListener("click", () => {
     Object.assign(state.filters, { kind: "all", status: "all", role: "all", repo: "all", text: "" });
     dom.filterText.value = "";
-    if (state.focusStrict) resumeFullHistory();
     onFiltersChanged();
   });
 
@@ -2391,7 +2334,6 @@
       commented: { kind: "all", role: "commented" },
     };
     Object.assign(state.filters, presets[card.dataset.card], { status: "all", repo: "all" });
-    if (state.focusStrict) resumeFullHistory();
     switchView("feed");
     onFiltersChanged();
   });
@@ -3516,7 +3458,6 @@
       if (!m || !focusMatchesCurrent(m)) state.activeFocusId = null;
       renderFocusUI();
     }
-    if (analytics && state.focusStrict) resumeFullHistory();
     renderAll();
   }
   dom.tabBtnFeed.addEventListener("click", () => switchView("feed"));
@@ -3865,39 +3806,38 @@
       return;
     }
 
+    // Apply filters INSTANTLY (0ms, no wiping existing loaded history or KPIs!)
     state.activeFocusId = mode.id;
+    state.dateRange = mode.dateRange;
+    state.filters = { ...mode.filters };
+    dom.filterText.value = state.filters.text || "";
+    if (mode.pageSize) {
+      state.pageSize = Number(mode.pageSize);
+      prefSet("pagesize", String(state.pageSize));
+      renderPageSize();
+    }
+    state.focusPrefetchLabel = mode.name;
+    state.currentPage = 1;
+    switchView(mode.viewMode || "feed");
     renderFocusUI();
 
-    if (mode.freshOnApply) {
-      showToast(`Launching "${mode.name}" — fetching fresh from GitHub`);
-      clearTimeout(snapshotTimer);
-      snapshotTimer = null;
-      freshEpoch++;
-      abortStaleJobs();
-      const prevScopes = state.scopes;
-      await Promise.all([cacheClear({ keepSnapshots: true }), deleteSnapshot(state.login)]);
-      await startTracking(state.login, {
-        fresh: true,
-        focusMode: mode,
-        prevScopes,
-        epochAlreadyBumped: true,
-        cacheAlreadyCleared: true,
-      });
-    } else {
-      state.dateRange = mode.dateRange;
-      state.filters = { ...mode.filters };
-      dom.filterText.value = state.filters.text || "";
-      if (mode.pageSize) {
-        state.pageSize = Number(mode.pageSize);
-        prefSet("pagesize", String(state.pageSize));
-        renderPageSize();
+    if (mode.freshOnApply && hasFocusFilter(mode)) {
+      // Quietly fetch fresh matching items in the background (1 call with cache: "no-store")
+      // without wiping the rest of the loaded history or showing a blank screen.
+      const gen = state.gen;
+      const isStale = () => gen !== state.gen;
+      showToast(`Refreshing "${mode.name}" live…`, 1800);
+      try {
+        await runFocusPrefetch(mode, isStale);
+        if (isStale()) return;
+        state.lastFreshAt = Date.now();
+        scheduleSnapshot();
+        renderAll();
+      } catch (err) {
+        if (!isStale() && !err.cancelled) showToast(`Could not refresh: ${err.message}`);
       }
-      state.focusFetchDone = false;
-      state.focusPrefetchLabel = mode.name;
-      state.currentPage = 1;
-      switchView(mode.viewMode || "feed");
-      renderFocusUI();
-      showToast(`Applied "${mode.name}"`);
+    } else {
+      showToast(`Applied "${mode.name}"`, 1600);
     }
   }
 
@@ -3912,7 +3852,6 @@
       dom.filterText.value = "";
       state.dateRange = "30d";
       state.currentPage = 1;
-      if (state.focusStrict) resumeFullHistory();
       renderAll();
     }
     renderFocusUI();
@@ -4189,7 +4128,6 @@
 
   dom.btnToken?.addEventListener("click", openTokenModal);
   dom.btnSyncToken?.addEventListener("click", openTokenModal);
-  dom.btnLoadFull?.addEventListener("click", resumeFullHistory);
   dom.modalTokenClose?.addEventListener("click", closeTokenModal);
   dom.modalToken?.addEventListener("click", (e) => {
     if (e.target === dom.modalToken) closeTokenModal();
