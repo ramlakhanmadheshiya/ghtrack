@@ -157,7 +157,47 @@
     core: { remaining: null, reset: 0, active: 0, max: 4, queue: [], timer: null },
   };
   const inflight = new Map();
+  const activeJobs = new Set();
+  let rateTickTimer = null;
   let jobSeq = 0;
+
+  function abortStaleJobs() {
+    for (const job of activeJobs) {
+      if (job.epoch !== freshEpoch) {
+        job.abortedByReset = true;
+        try {
+          job.controller?.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    for (const L of Object.values(limits)) {
+      if (L.timer) {
+        clearTimeout(L.timer);
+        L.timer = null;
+      }
+      for (const j of L.queue.splice(0)) j.reject(new ApiError("cancelled", 0, { cancelled: true }));
+    }
+    if (rateTickTimer) {
+      clearInterval(rateTickTimer);
+      rateTickTimer = null;
+    }
+  }
+
+  function ensureRateTicker() {
+    if (rateTickTimer) return;
+    rateTickTimer = setInterval(() => {
+      const L = limits.search;
+      if (L.remaining !== 0 || !L.queue.length || Date.now() >= L.reset) {
+        clearInterval(rateTickTimer);
+        rateTickTimer = null;
+        renderBanner();
+        return;
+      }
+      renderBanner();
+    }, 1000);
+  }
 
   class ApiError extends Error {
     constructor(message, status, extra = {}) {
@@ -239,6 +279,10 @@
             pump(bucket);
           }, Math.max(250, L.reset - now + 300));
         }
+        if (bucket === "search") {
+          ensureRateTicker();
+          renderBanner();
+        }
         break;
       }
       L.queue.shift();
@@ -257,6 +301,8 @@
   async function runJob(job) {
     const L = limits[job.bucket];
     const controller = new AbortController();
+    job.controller = controller;
+    activeJobs.add(job);
     const timeout = setTimeout(() => controller.abort(), 25000);
     try {
       const res = await fetch(apiBase + job.path, {
@@ -307,7 +353,9 @@
         job.reject(new ApiError(data?.message || `GitHub error ${res.status}`, res.status, { errors: data?.errors }));
       }
     } catch {
-      if ((job.attempts || 0) < 2 && navigator.onLine !== false && job.epoch === freshEpoch) {
+      if (job.abortedByReset || job.epoch !== freshEpoch) {
+        job.reject(new ApiError("cancelled", 0, { cancelled: true }));
+      } else if ((job.attempts || 0) < 2 && navigator.onLine !== false) {
         job.attempts = (job.attempts || 0) + 1;
         setTimeout(() => {
           if (job.epoch === freshEpoch) {
@@ -322,6 +370,7 @@
       }
     } finally {
       clearTimeout(timeout);
+      activeJobs.delete(job);
       L.active--;
       pump(job.bucket);
     }
@@ -861,9 +910,7 @@
     const isStale = () => gen !== state.gen;
 
     if (isFresh && !opts.epochAlreadyBumped) freshEpoch++;
-    for (const L of Object.values(limits)) {
-      for (const j of L.queue.splice(0)) j.reject(new ApiError("cancelled", 0, { cancelled: true }));
-    }
+    abortStaleJobs();
     if (isFresh) {
       clearTimeout(snapshotTimer);
       snapshotTimer = null;
@@ -912,7 +959,7 @@
       viewMode: nextView,
       pageSize: nextPageSize,
       freshRun: isFresh,
-      activeFocusId: focusMode ? focusMode.id : opts.preserveFilters ? state.activeFocusId : null,
+      activeFocusId: focusMode && focusMode.id !== "__current" ? focusMode.id : opts.preserveFilters ? state.activeFocusId : null,
       focusFetchDone: false,
       focusPrefetchLabel: focusMode ? focusMode.name : "",
       syncing: true,
@@ -1121,9 +1168,11 @@
   async function runHarvest(gen, snap, isStale, focusMode = null) {
     // 0. If a Focus Mode with filters is active on a fresh run, pull its exact live items FIRST
     state.syncing = true;
+    let didReviews = false;
     if (focusMode && hasFocusFilter(focusMode) && state.freshRun) {
       await runFocusPrefetch(focusMode, isStale);
       if (isStale()) return;
+      if (focusMode.filters.status === "open" || focusMode.filters.status === "draft") didReviews = true;
     }
 
     // 1. First 100 of every bucket: the newest list + exact bucket totals
@@ -1136,14 +1185,22 @@
     deriveCreatedCounts();
     loadExtraCounts(gen);
     renderAll();
-    // Review decisions + latest activity matter for daily use: fetch them right away
-    loadReviewStates(isStale).then(() => {
-      if (isStale()) return;
-      scheduleSnapshot();
-      renderAll();
-    });
-    loadLatestActivity(isStale);
-    loadLinkedPrs(isStale);
+    // Review decisions + latest activity matter for daily use: fetch them once per run
+    const prHarvestersDone = state.harvesters.filter((h) => h.kind === "pr").every((h) => h.done);
+    const hasOpenCreatedPr = Array.from(state.itemsMap.values()).some((i) => i.kind === "pr" && i.bucket === "created" && (i.status === "open" || i.status === "draft"));
+    if (!didReviews && (!prHarvestersDone || hasOpenCreatedPr)) {
+      loadReviewStates(isStale).then(() => {
+        if (isStale()) return;
+        scheduleSnapshot();
+        renderAll();
+      });
+      loadLatestActivity(isStale);
+    }
+    const issueHarvestersDone = state.harvesters.filter((h) => h.kind === "issue").every((h) => h.done);
+    const hasOpenIssue = Array.from(state.itemsMap.values()).some((i) => i.kind === "issue" && i.status === "open");
+    if (!issueHarvestersDone || hasOpenIssue) {
+      loadLinkedPrs(isStale);
+    }
 
     // 2. Everything else, 100 at a time, strongest link first
     for (const h of state.harvesters) {
@@ -1565,7 +1622,13 @@
     if (isStale()) return;
     mergeItems(items, h.bucket);
     recomputeCounts();
+    if (!state.listReady && items.length > 0) {
+      state.listReady = true;
+      dom.btnSearch.disabled = false;
+      dom.btnSearch.textContent = "Track";
+    }
     renderOverview();
+    renderBanner();
     scheduleRender();
     if (!snap) return;
     // Catch up on everything updated since the saved copy
@@ -1783,6 +1846,18 @@
     if (!state.login || state.fatal) return;
     const total = lifetimeTotal();
     const loaded = state.itemsMap.size;
+    const L = limits.search;
+    const waitingLimit = L.remaining === 0 && L.queue.length > 0 && L.reset > Date.now();
+    if (waitingLimit) {
+      const secs = Math.max(1, Math.ceil((L.reset - Date.now()) / 1000));
+      const pct = total ? Math.max(8, Math.min(95, Math.round((loaded / total) * 100))) : loaded ? 30 : 8;
+      return setBanner(
+        loaded
+          ? `${fmt(loaded)} items ready · waiting for GitHub search limit (resumes in ${secs}s)`
+          : `Waiting for GitHub search limit · resumes in ${secs}s`,
+        pct
+      );
+    }
     if (state.freshRun && state.focusPrefetchLabel && !state.focusFetchDone) {
       return setBanner(`Fresh reload · fetching ${state.focusPrefetchLabel} from GitHub…`, 18);
     }
@@ -3359,16 +3434,29 @@
       clearTimeout(snapshotTimer);
       snapshotTimer = null;
       freshEpoch++;
-      for (const L of Object.values(limits)) {
-        for (const j of L.queue.splice(0)) j.reject(new ApiError("cancelled", 0, { cancelled: true }));
-      }
+      abortStaleJobs();
       await cacheClear({ keepSnapshots: false });
 
       if (state.login) {
         showToast("Cache cleared — fetching fresh data from GitHub");
         const prevScopes = state.scopes;
+        const activeMode = state.activeFocusId ? getFocusMode(state.activeFocusId) : null;
+        const currentAsFocus =
+          activeMode ||
+          (state.filters.kind !== "all" || state.filters.status !== "all" || state.filters.role !== "all" || state.filters.repo !== "all" || state.filters.text
+            ? {
+                id: "__current",
+                name: "active filters",
+                dateRange: state.dateRange,
+                viewMode: state.viewMode,
+                pageSize: "",
+                freshOnApply: true,
+                filters: { ...state.filters },
+              }
+            : null);
         await startTracking(state.login, {
           fresh: true,
+          focusMode: currentAsFocus,
           preserveView: true,
           preserveFilters: true,
           preserveRange: true,
@@ -3640,9 +3728,7 @@
       clearTimeout(snapshotTimer);
       snapshotTimer = null;
       freshEpoch++;
-      for (const L of Object.values(limits)) {
-        for (const j of L.queue.splice(0)) j.reject(new ApiError("cancelled", 0, { cancelled: true }));
-      }
+      abortStaleJobs();
       const prevScopes = state.scopes;
       await Promise.all([cacheClear({ keepSnapshots: true }), deleteSnapshot(state.login)]);
       await startTracking(state.login, {
