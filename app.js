@@ -17,6 +17,24 @@
 
   let apiBase = GITHUB_API;       // switches to /api/gh when served by server.js
   let localProxy = false;
+  const TOKEN_KEY = "token";      // stored in localStorage as ghtrack_token
+
+  function getUserToken() {
+    try {
+      return (localStorage.getItem(`ghtrack_${TOKEN_KEY}`) || "").trim();
+    } catch {
+      return "";
+    }
+  }
+  function setUserToken(val) {
+    try {
+      const clean = (val || "").trim();
+      if (clean) localStorage.setItem(`ghtrack_${TOKEN_KEY}`, clean);
+      else localStorage.removeItem(`ghtrack_${TOKEN_KEY}`);
+    } catch {
+      /* private mode */
+    }
+  }
 
   // ── Response cache (memory + IndexedDB, 10 minutes) ─────────────────
   const DB_NAME = "ghtrack_cache_db";
@@ -305,8 +323,13 @@
     activeJobs.add(job);
     const timeout = setTimeout(() => controller.abort(), 25000);
     try {
-      const res = await fetch(apiBase + job.path, {
-        headers: { Accept: job.html ? "application/vnd.github.html+json" : "application/vnd.github+json" },
+      const userToken = getUserToken();
+      // When the user adds their own token, ALWAYS talk straight to api.github.com (never a proxy)
+      const base = userToken ? GITHUB_API : apiBase;
+      const headers = { Accept: job.html ? "application/vnd.github.html+json" : "application/vnd.github+json" };
+      if (userToken) headers.Authorization = `Bearer ${userToken}`;
+      const res = await fetch(base + job.path, {
+        headers,
         cache: job.fresh ? "no-store" : "default",
         signal: controller.signal,
       });
@@ -564,17 +587,15 @@
   // ── Bucket harvester: one GitHub search per 100 items ───────────────
   // The 5 relationship buckets split a person's involvement with no overlap,
   // so loading them gives every item exactly once, already labelled.
-  // "Created" is loaded as two lists (PRs, issues) so both totals come free
+  // "Created" loads PRs and issues in ONE combined search (author:login) to save a call.
   // scopes = [null] normally; for accounts hidden from GitHub search it is a
   // list of repository groups, and every bucket query runs inside each group.
   function makeHarvesters(login, scopes = [null]) {
     const list = [];
-    for (const [order, make] of [
-      [0, (pre, set) => new BucketHarvester("created", `${pre}author:${login} is:pr`, "pr", set)],
-      [1, (pre, set) => new BucketHarvester("created", `${pre}author:${login} is:issue`, "issue", set)],
-      ...REL_ORDER.slice(1).map((b, i) => [i + 2, (pre, set) => new BucketHarvester(b, `${pre}${bucketExpr(b, login)}`, null, set)]),
+    for (const make of [
+      (pre, set) => new BucketHarvester("created", `${pre}author:${login}`, null, set),
+      ...REL_ORDER.slice(1).map((b) => (pre, set) => new BucketHarvester(b, `${pre}${bucketExpr(b, login)}`, null, set)),
     ]) {
-      void order;
       for (const scope of scopes) {
         const pre = scope ? `(${scope.map((r) => `repo:${r}`).join(" OR ")}) ` : "";
         list.push(make(pre, scope ? new Set(scope.map((r) => r.toLowerCase())) : null));
@@ -659,6 +680,7 @@
     armedFocusId: null,        // focus mode queued on the landing page before search
     focusFetchDone: false,     // true once the targeted focus mode query finishes
     focusPrefetchLabel: "",    // active focus mode name shown during fresh prefetch
+    focusStrict: false,        // true when only the focused preset query ran (full history deferred)
     fatal: false,
   };
 
@@ -680,6 +702,21 @@
     sync: $("sync"),
     streamText: $("stream-text"),
     streamProgressFill: $("stream-progress-fill"),
+    btnLoadFull: $("btn-load-full"),
+    btnSyncToken: $("btn-sync-token"),
+
+    btnToken: $("btn-token"),
+    tokenBtnLabel: $("token-btn-label"),
+    tokenActiveDot: $("token-active-dot"),
+    modalToken: $("modal-token"),
+    modalTokenClose: $("modal-token-close"),
+    inputPat: $("input-pat"),
+    btnTogglePat: $("btn-toggle-pat"),
+    btnTestToken: $("btn-test-token"),
+    btnRemoveToken: $("btn-remove-token"),
+    btnSaveToken: $("btn-save-token"),
+    tokenStatus: $("token-status"),
+    tokenLiveMeta: $("token-live-meta"),
 
     telemetryBar: $("telemetry-bar"),
     statTotal: $("stat-total"),
@@ -962,6 +999,7 @@
       activeFocusId: focusMode && focusMode.id !== "__current" ? focusMode.id : opts.preserveFilters ? state.activeFocusId : null,
       focusFetchDone: false,
       focusPrefetchLabel: focusMode ? focusMode.name : "",
+      focusStrict: false,
       syncing: true,
       currentPage: 1,
     });
@@ -1150,7 +1188,7 @@
     renderAll();
     // Immediately pull review decisions & latest activity for fresh open PRs/issues
     if (f.status === "open" || f.status === "draft") {
-      loadReviewStates(isStale).then(() => {
+      loadReviewStates(isStale, { strictKnown: f.kind === "pr" && f.role === "created" }).then(() => {
         if (isStale()) return;
         scheduleSnapshot();
         renderAll();
@@ -1166,16 +1204,29 @@
   }
 
   async function runHarvest(gen, snap, isStale, focusMode = null) {
-    // 0. If a Focus Mode with filters is active on a fresh run, pull its exact live items FIRST
+    // 0. Strict Focus Mode: run ONLY the focused preset's exact live query (1–2 calls total!)
+    //    and defer the 5 background bucket harvesters until the user asks for full history.
     state.syncing = true;
-    let didReviews = false;
-    if (focusMode && hasFocusFilter(focusMode) && state.freshRun) {
+    const isStrictFocus = Boolean(focusMode && hasFocusFilter(focusMode) && state.freshRun);
+    if (isStrictFocus) {
       await runFocusPrefetch(focusMode, isStale);
       if (isStale()) return;
-      if (focusMode.filters.status === "open" || focusMode.filters.status === "draft") didReviews = true;
+      state.focusStrict = true;
+      state.syncing = false;
+      state.listReady = true;
+      state.freshRun = false;
+      state.lastFreshAt = Date.now();
+      dom.btnSearch.disabled = false;
+      dom.btnSearch.textContent = "Track";
+      renderAll();
+      return;
     }
 
-    // 1. First 100 of every bucket: the newest list + exact bucket totals
+    await runFullBuckets(gen, snap, isStale);
+  }
+
+  async function runFullBuckets(gen, snap, isStale) {
+    // 1. First 100 of every bucket: the newest list + exact bucket totals (5 calls total)
     await Promise.all(state.harvesters.map((h) => firstPages(h, snap, isStale)));
     if (isStale()) return;
     state.syncing = false;
@@ -1185,20 +1236,19 @@
     deriveCreatedCounts();
     loadExtraCounts(gen);
     renderAll();
-    // Review decisions + latest activity matter for daily use: fetch them once per run
-    const prHarvestersDone = state.harvesters.filter((h) => h.kind === "pr").every((h) => h.done);
+    // Review decisions + latest activity: smart check uses Core API for 1–2 open PRs (0 search calls)
+    const createdHarvestersDone = state.harvesters.filter((h) => h.bucket === "created").every((h) => h.done);
     const hasOpenCreatedPr = Array.from(state.itemsMap.values()).some((i) => i.kind === "pr" && i.bucket === "created" && (i.status === "open" || i.status === "draft"));
-    if (!didReviews && (!prHarvestersDone || hasOpenCreatedPr)) {
-      loadReviewStates(isStale).then(() => {
+    if (!createdHarvestersDone || hasOpenCreatedPr) {
+      loadReviewStates(isStale, { strictKnown: createdHarvestersDone }).then(() => {
         if (isStale()) return;
         scheduleSnapshot();
         renderAll();
       });
       loadLatestActivity(isStale);
     }
-    const issueHarvestersDone = state.harvesters.filter((h) => h.kind === "issue").every((h) => h.done);
     const hasOpenIssue = Array.from(state.itemsMap.values()).some((i) => i.kind === "issue" && i.status === "open");
-    if (!issueHarvestersDone || hasOpenIssue) {
+    if (!createdHarvestersDone || hasOpenIssue) {
       loadLinkedPrs(isStale);
     }
 
@@ -1228,6 +1278,25 @@
     }
     flushSnapshotNow();
     renderAll();
+  }
+
+  // Seamlessly expand a strict Focus Mode view to full lifetime history without wiping loaded items
+  async function resumeFullHistory() {
+    if (!state.login || !state.focusStrict) return;
+    const gen = state.gen;
+    const isStale = () => gen !== state.gen;
+    state.focusStrict = false;
+    state.syncing = true;
+    state.harvesters = makeHarvesters(state.login, state.scopes || [null]);
+    renderAll();
+    try {
+      await runFullBuckets(gen, null, isStale);
+    } catch (err) {
+      if (isStale() || err.cancelled) return;
+      state.harvestError = err.message;
+      state.syncing = false;
+      renderAll();
+    }
   }
 
   function scopedQueries(q) {
@@ -1288,9 +1357,54 @@
     scheduleSnapshot();
   }
 
-  // Review decision for their open PRs (3 searches cover all of them)
-  async function loadReviewStates(isStale) {
+  // Review decision for their open PRs:
+  // Uses Core API (60/hr, or 5,000/hr with token) when 1–2 open PRs are known — saving 3 Search API calls!
+  // Falls back to 3 Search queries only when there are 3+ open PRs or open PRs aren't fully loaded yet.
+  async function loadReviewStates(isStale, opts = {}) {
     const u = state.login;
+    const openCreated = Array.from(state.itemsMap.values()).filter(
+      (i) => i.kind === "pr" && i.bucket === "created" && (i.status === "open" || i.status === "draft")
+    );
+    if (opts.strictKnown && openCreated.length === 0) {
+      state.reviewState = new Map();
+      return;
+    }
+    if (opts.strictKnown && openCreated.length <= 2) {
+      const next = new Map();
+      for (const item of openCreated) {
+        if (isStale()) return;
+        const [owner, name] = item.repo.split("/");
+        const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${item.number}`;
+        try {
+          const [pr, reviews] = await Promise.all([
+            apiGet(base, { bucket: "core", priority: 2 }),
+            apiGet(`${base}/reviews?per_page=100`, { bucket: "core", priority: 2 }),
+          ]);
+          if (isStale()) return;
+          const head = pr?.head?.sha;
+          const last = new Map();
+          for (const r of (reviews || []).filter((r) => r.submitted_at).sort((a, b) => (a.submitted_at < b.submitted_at ? -1 : 1))) {
+            if (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) last.set(r.user?.login, r);
+          }
+          const decisions = Array.from(last.values());
+          const blocking = decisions.filter((r) => r.state === "CHANGES_REQUESTED");
+          if (blocking.length) {
+            const addressed = !!head && blocking.every((r) => r.commit_id && r.commit_id !== head);
+            next.set(item.id, "changes_requested");
+            state.reviewCheck.set(item.id, { updatedAt: item.updatedAt, addressed });
+          } else if (decisions.some((r) => r.state === "APPROVED")) {
+            next.set(item.id, "approved");
+          } else if ((pr?.requested_reviewers || []).length || (pr?.requested_teams || []).length) {
+            next.set(item.id, "required");
+          }
+        } catch (err) {
+          if (err.rateLimited) return;
+        }
+      }
+      state.reviewState = next;
+      return;
+    }
+
     const next = new Map();
     const changed = new Map(); // id -> updated_at of PRs GitHub marks "changes requested"
     try {
@@ -1649,18 +1763,17 @@
     return it.bucket === h.bucket && (!h.kind || it.kind === h.kind) && (!h.scope || h.scope.has(it.repo.toLowerCase()));
   }
 
-  // Totals = sum over every harvester of the same kind (one per repo group)
+  // Totals = sum over every harvester of the same bucket (one per repo group)
   function recomputeCounts() {
     const groups = new Map();
     for (const h of state.harvesters) {
-      const key = h.kind === "pr" ? "prs" : h.kind === "issue" ? "issues" : h.bucket;
+      const key = h.bucket;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(h);
     }
     for (const [key, hs] of groups) {
       if (hs.every((h) => h.total !== null)) state.counts[key] = hs.reduce((n, h) => n + h.total, 0);
     }
-    if (state.counts.prs !== undefined && state.counts.issues !== undefined) state.counts.created = state.counts.prs + state.counts.issues;
   }
 
   function bucketLoaded(h) {
@@ -1690,24 +1803,31 @@
   // When every item they created is loaded, PR/issue numbers need no extra search
   function deriveCreatedCounts() {
     const mine = Array.from(state.itemsMap.values()).filter((i) => i.bucket === "created");
-    const allDone = (kind) => state.harvesters.filter((h) => h.kind === kind).every((h) => h.done);
-    if (allDone("pr") || mine.filter((i) => i.kind === "pr").length >= (state.counts.prs ?? Infinity)) {
-      state.counts.merged = mine.filter((i) => i.kind === "pr" && i.status === "merged").length;
-    }
-    if (allDone("issue") || mine.filter((i) => i.kind === "issue").length >= (state.counts.issues ?? Infinity)) {
-      state.counts.openIssues = mine.filter((i) => i.kind === "issue" && i.status === "open").length;
+    const createdDone = state.harvesters.filter((h) => h.bucket === "created").every((h) => h.done);
+    if (createdDone || (state.counts.created !== undefined && mine.length >= state.counts.created)) {
+      const prs = mine.filter((i) => i.kind === "pr");
+      const issues = mine.filter((i) => i.kind === "issue");
+      state.counts.prs = prs.length;
+      state.counts.merged = prs.filter((i) => i.status === "merged").length;
+      state.counts.issues = issues.length;
+      state.counts.openIssues = issues.filter((i) => i.status === "open").length;
     }
     renderOverview();
   }
 
-  // Background counts that need their own search
+  // Background counts that need their own search (only when created bucket > 100 items)
   function loadExtraCounts(gen) {
     const u = state.login;
     const isStale = () => gen !== state.gen;
     const jobs = {};
     if (state.scopes) return; // account hidden from search: numbers come from the loaded list
-    if (!state.harvesters[0].done) jobs.merged = [`author:${u} is:pr is:merged`, 2];
-    if (!state.harvesters[1].done) jobs.openIssues = [`author:${u} is:issue is:open`, 2];
+    const createdDone = state.harvesters.filter((h) => h.bucket === "created").every((h) => h.done);
+    if (!createdDone) {
+      jobs.prs = [`author:${u} is:pr`, 2];
+      jobs.issues = [`author:${u} is:issue`, 2];
+      jobs.merged = [`author:${u} is:pr is:merged`, 2];
+      jobs.openIssues = [`author:${u} is:issue is:open`, 2];
+    }
     for (const [key, [q, priority]] of Object.entries(jobs)) {
       countQuery(q, priority, isStale)
         .then((n) => {
@@ -1801,6 +1921,20 @@
   }
 
   function renderOverview() {
+    if (state.focusStrict) {
+      const f = state.filters;
+      const items = getFilteredItems();
+      const dash = "—";
+      dom.statTotal.textContent = dash;
+      dom.statTotalSub.textContent = "Focus view active";
+      dom.statPrs.textContent = f.kind === "pr" && f.role === "created" ? fmt(items.length) : dash;
+      dom.statPrsSub.textContent = f.kind === "pr" && f.role === "created" ? `${f.status === "all" ? "in focus" : `${f.status} · in focus`}` : "click to load all";
+      dom.statIssues.textContent = f.kind === "issue" && f.role === "created" ? fmt(items.length) : dash;
+      dom.statIssuesSub.textContent = f.kind === "issue" && f.role === "created" ? `${f.status === "all" ? "in focus" : `${f.status} · in focus`}` : "click to load all";
+      dom.statReviews.textContent = f.role === "reviewed" ? fmt(items.length) : dash;
+      dom.statComments.textContent = f.role === "commented" ? fmt(items.length) : dash;
+      return;
+    }
     const range = typeof rangeBounds === "function" ? rangeBounds() : null;
     if (range || state.harvestDone) {
       // Same source as the list, so every number on the page agrees
@@ -1848,6 +1982,9 @@
     const loaded = state.itemsMap.size;
     const L = limits.search;
     const waitingLimit = L.remaining === 0 && L.queue.length > 0 && L.reset > Date.now();
+    const hasToken = Boolean(getUserToken());
+    if (dom.btnLoadFull) dom.btnLoadFull.hidden = !state.focusStrict;
+    if (dom.btnSyncToken) dom.btnSyncToken.hidden = !(waitingLimit && !hasToken);
     if (waitingLimit) {
       const secs = Math.max(1, Math.ceil((L.reset - Date.now()) / 1000));
       const pct = total ? Math.max(8, Math.min(95, Math.round((loaded / total) * 100))) : loaded ? 30 : 8;
@@ -1857,6 +1994,11 @@
           : `Waiting for GitHub search limit · resumes in ${secs}s`,
         pct
       );
+    }
+    if (state.focusStrict) {
+      const at = state.lastFreshAt ? new Date(state.lastFreshAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      const label = state.focusPrefetchLabel || "Focus view";
+      return setBanner(`Fresh ${label} · ${fmt(loaded)} item${loaded === 1 ? "" : "s"}${at ? ` · updated ${at}` : ""}`, 100, "done");
     }
     if (state.freshRun && state.focusPrefetchLabel && !state.focusFetchDone) {
       return setBanner(`Fresh reload · fetching ${state.focusPrefetchLabel} from GitHub…`, 18);
@@ -2198,6 +2340,7 @@
   dom.clearFilters.addEventListener("click", () => {
     Object.assign(state.filters, { kind: "all", status: "all", role: "all", repo: "all", text: "" });
     dom.filterText.value = "";
+    if (state.focusStrict) resumeFullHistory();
     onFiltersChanged();
   });
 
@@ -2248,6 +2391,7 @@
       commented: { kind: "all", role: "commented" },
     };
     Object.assign(state.filters, presets[card.dataset.card], { status: "all", repo: "all" });
+    if (state.focusStrict) resumeFullHistory();
     switchView("feed");
     onFiltersChanged();
   });
@@ -3372,6 +3516,7 @@
       if (!m || !focusMatchesCurrent(m)) state.activeFocusId = null;
       renderFocusUI();
     }
+    if (analytics && state.focusStrict) resumeFullHistory();
     renderAll();
   }
   dom.tabBtnFeed.addEventListener("click", () => switchView("feed"));
@@ -3767,6 +3912,7 @@
       dom.filterText.value = "";
       state.dateRange = "30d";
       state.currentPage = 1;
+      if (state.focusStrict) resumeFullHistory();
       renderAll();
     }
     renderFocusUI();
@@ -3964,6 +4110,136 @@
     }
   });
 
+  // ── Optional BYO GitHub Token (stored strictly in localStorage) ─────
+  function renderTokenUI() {
+    const has = Boolean(getUserToken());
+    if (dom.tokenActiveDot) dom.tokenActiveDot.hidden = !has;
+    if (dom.btnToken) {
+      dom.btnToken.classList.toggle("active", has);
+      dom.btnToken.title = has
+        ? "GitHub token active (30 search/min · 5,000 req/hr)"
+        : "Optional GitHub token (30 search/min · 5,000 req/hr)";
+    }
+    if (dom.btnRemoveToken) dom.btnRemoveToken.hidden = !has;
+  }
+
+  function showTokenStatus(text, ok) {
+    if (!dom.tokenStatus) return;
+    dom.tokenStatus.textContent = text;
+    dom.tokenStatus.className = `token-status ${ok ? "ok" : "err"}`;
+    dom.tokenStatus.hidden = false;
+  }
+
+  function updateTokenLiveMeta() {
+    if (!dom.tokenLiveMeta) return;
+    const s = limits.search;
+    const c = limits.core;
+    const parts = [];
+    if (s.remaining !== null) parts.push(`Search remaining: ${s.remaining}`);
+    if (c.remaining !== null) parts.push(`Core remaining: ${c.remaining}`);
+    dom.tokenLiveMeta.textContent = parts.join(" · ");
+  }
+
+  function openTokenModal() {
+    closeFocusMenu();
+    closeThemeMenu();
+    if (dom.inputPat) {
+      dom.inputPat.value = getUserToken();
+      dom.inputPat.type = "password";
+    }
+    if (dom.btnTogglePat) dom.btnTogglePat.textContent = "Show";
+    if (dom.tokenStatus) dom.tokenStatus.hidden = true;
+    if (dom.btnRemoveToken) dom.btnRemoveToken.hidden = !getUserToken();
+    updateTokenLiveMeta();
+    dom.modalToken.hidden = false;
+    setTimeout(() => dom.inputPat?.focus(), 0);
+  }
+
+  function closeTokenModal() {
+    if (dom.modalToken) dom.modalToken.hidden = true;
+  }
+
+  async function verifyToken(token) {
+    const headers = { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}` };
+    const [userRes, rateRes] = await Promise.all([
+      fetch(`${GITHUB_API}/user`, { headers, cache: "no-store" }),
+      fetch(`${GITHUB_API}/rate_limit`, { headers, cache: "no-store" }),
+    ]);
+    if (!userRes.ok) {
+      const errData = await userRes.json().catch(() => null);
+      throw new Error(errData?.message || `HTTP ${userRes.status}`);
+    }
+    const user = await userRes.json();
+    const rate = rateRes.ok ? await rateRes.json().catch(() => null) : null;
+    const search = rate?.resources?.search;
+    const core = rate?.resources?.core;
+    return {
+      login: user.login,
+      searchText: search ? `Search ${search.remaining}/${search.limit}/min` : "30 search/min",
+      coreText: core ? `Core ${core.remaining}/${core.limit}/hr` : "5,000 core/hr",
+    };
+  }
+
+  function resetRateBudgets() {
+    for (const L of Object.values(limits)) {
+      L.remaining = null;
+      L.reset = 0;
+    }
+  }
+
+  dom.btnToken?.addEventListener("click", openTokenModal);
+  dom.btnSyncToken?.addEventListener("click", openTokenModal);
+  dom.btnLoadFull?.addEventListener("click", resumeFullHistory);
+  dom.modalTokenClose?.addEventListener("click", closeTokenModal);
+  dom.modalToken?.addEventListener("click", (e) => {
+    if (e.target === dom.modalToken) closeTokenModal();
+  });
+
+  dom.btnTogglePat?.addEventListener("click", () => {
+    if (!dom.inputPat) return;
+    const show = dom.inputPat.type === "password";
+    dom.inputPat.type = show ? "text" : "password";
+    dom.btnTogglePat.textContent = show ? "Hide" : "Show";
+  });
+
+  dom.btnTestToken?.addEventListener("click", async () => {
+    const val = dom.inputPat?.value.trim() || "";
+    if (!val) return showTokenStatus("Paste a token first to test it.", false);
+    dom.btnTestToken.disabled = true;
+    dom.btnTestToken.textContent = "Testing…";
+    try {
+      const info = await verifyToken(val);
+      showTokenStatus(`Connected as @${info.login} · ${info.searchText} · ${info.coreText}`, true);
+    } catch (err) {
+      showTokenStatus(`Token check failed: ${err.message}`, false);
+    } finally {
+      dom.btnTestToken.disabled = false;
+      dom.btnTestToken.textContent = "Test";
+    }
+  });
+
+  dom.btnSaveToken?.addEventListener("click", async () => {
+    const val = dom.inputPat?.value.trim() || "";
+    if (!val) return showTokenStatus("Paste a token first, or click Remove token.", false);
+    setUserToken(val);
+    resetRateBudgets();
+    renderTokenUI();
+    closeTokenModal();
+    showToast("Token saved locally — higher GitHub limits active");
+    if (state.login) {
+      await hardRestart();
+    }
+  });
+
+  dom.btnRemoveToken?.addEventListener("click", () => {
+    setUserToken("");
+    resetRateBudgets();
+    if (dom.inputPat) dom.inputPat.value = "";
+    renderTokenUI();
+    showTokenStatus("Token removed — using public GitHub limits.", true);
+    showToast("Token removed");
+  });
+
   // ── Theme: System / Light / Dark ────────────────────────────────────
   const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
   function effectiveTheme() {
@@ -4032,6 +4308,7 @@
       closeThemeMenu();
       closeFocusMenu();
       if (dom.modalFocus && !dom.modalFocus.hidden) closeFocusModal();
+      if (dom.modalToken && !dom.modalToken.hidden) closeTokenModal();
       for (const d of openDropdowns) d.close();
     }
   });
@@ -4061,6 +4338,7 @@
     applyTheme(prefGet("theme", "system"));
     renderRecent();
     renderFocusUI();
+    renderTokenUI();
     const yearEl = $("year");
     if (yearEl) yearEl.textContent = String(new Date().getFullYear());
     initCharts();

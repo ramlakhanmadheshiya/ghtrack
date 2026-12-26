@@ -49,6 +49,12 @@
           <span class="hdr-label">Hard restart</span>
         </button>
 
+        <button type="button" class="hdr-btn hdr-token" id="btn-token" aria-label="GitHub token settings" title="Optional GitHub token (30 search/min · 5,000 req/hr)">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8h6M12.5 8v2.2M14.5 8v1.5"/></svg>
+          <span class="hdr-label" id="token-btn-label">Token</span>
+          <span class="tok-dot" id="token-active-dot" hidden></span>
+        </button>
+
         <div class="theme" id="theme">
           <button type="button" class="theme-btn" id="theme-btn" aria-haspopup="menu" aria-expanded="false" aria-label="Theme"></button>
           <div class="theme-menu" role="menu">
@@ -127,6 +133,8 @@
       <div class="sync" id="sync">
         <span class="sync-dot"></span>
         <span id="stream-text">Loading…</span>
+        <button type="button" class="sync-action" id="btn-load-full" hidden>Load full history</button>
+        <button type="button" class="sync-action sync-token-cta" id="btn-sync-token" hidden>Add free token</button>
         <div class="sync-bar"><div class="sync-fill" id="stream-progress-fill"></div></div>
       </div>
 
@@ -397,6 +405,60 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Optional GitHub Token Modal (BYOT) -->
+  <div class="modal-overlay" id="modal-token" role="dialog" aria-modal="true" aria-labelledby="modal-token-title" hidden>
+    <div class="modal-card modal-token-card">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="modal-token-title">Optional GitHub token</h2>
+          <p class="modal-sub">Upgrade from public limits using your own free read-only token.</p>
+        </div>
+        <button type="button" class="modal-close" id="modal-token-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body token-modal-body">
+        <div class="token-limits" id="token-limits">
+          <div class="tl-box">
+            <span class="tl-k">Without token</span>
+            <span class="tl-v">10 search/min · 60 core/hr</span>
+          </div>
+          <div class="tl-box hi">
+            <span class="tl-k">With your token</span>
+            <span class="tl-v">30 search/min · 5,000 core/hr</span>
+          </div>
+        </div>
+
+        <div class="token-privacy">
+          <strong>Private &amp; safe:</strong> Stored only in this browser’s <code>localStorage</code> and sent directly to <code>api.github.com</code>. Never shared with any server.
+        </div>
+
+        <div class="field">
+          <label for="input-pat">Personal access token <span class="muted">(0 permissions / public read-only)</span></label>
+          <div class="pat-wrap">
+            <input id="input-pat" type="password" placeholder="github_pat_... or ghp_..." autocomplete="off" spellcheck="false" />
+            <button type="button" class="pat-toggle" id="btn-toggle-pat" aria-label="Show token">Show</button>
+          </div>
+        </div>
+
+        <div class="token-links">
+          <a href="https://github.com/settings/tokens/new?description=ghtrack-readonly&amp;scopes=" target="_blank" rel="noopener">Create classic token (0 scopes) ↗</a>
+          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create fine-grained token ↗</a>
+        </div>
+
+        <div class="token-status" id="token-status" hidden></div>
+        <div class="token-live-meta" id="token-live-meta"></div>
+      </div>
+      <div class="modal-footer focus-modal-footer">
+        <div class="modal-footer-left">
+          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-remove-token" hidden>Remove token</button>
+        </div>
+        <div class="modal-footer-right">
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-test-token">Test</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-save-token">Save</button>
+        </div>
+      </div>
     </div>
   </div>
 
