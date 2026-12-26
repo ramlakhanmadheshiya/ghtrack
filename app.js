@@ -24,6 +24,7 @@
   const STORE = "responses";
   const SNAP_STORE = "snapshots";
   let dbPromise = null;
+  let freshEpoch = 0;             // bumped on every hard restart to isolate fresh fetches
   const memCache = new Map();
 
   function openDB() {
@@ -70,7 +71,8 @@
     });
   }
 
-  async function cacheSet(key, data) {
+  async function cacheSet(key, data, epoch = freshEpoch) {
+    if (epoch !== freshEpoch) return; // stale response from before a hard restart
     const rec = { key, data, savedAt: Date.now() };
     memCache.set(key, rec);
     const db = await openDB();
@@ -82,16 +84,53 @@
     }
   }
 
-  async function cacheClear() {
+  function clearStoreAsync(db, storeName) {
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, "readwrite");
+        tx.objectStore(storeName).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async function cacheClear({ keepSnapshots = false } = {}) {
     memCache.clear();
     const db = await openDB();
-    if (!db) return;
-    try {
-      db.transaction(STORE, "readwrite").objectStore(STORE).clear();
-      db.transaction(SNAP_STORE, "readwrite").objectStore(SNAP_STORE).clear();
-    } catch {
-      /* ignore */
+    if (db) {
+      const jobs = [clearStoreAsync(db, STORE)];
+      if (!keepSnapshots) jobs.push(clearStoreAsync(db, SNAP_STORE));
+      await Promise.all(jobs);
     }
+    if (!keepSnapshots && "caches" in window) {
+      try {
+        const names = await caches.keys();
+        await Promise.all(names.map((n) => caches.delete(n)));
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  async function deleteSnapshot(login) {
+    if (!login) return;
+    const db = await openDB();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SNAP_STORE, "readwrite");
+        tx.objectStore(SNAP_STORE).delete(login.toLowerCase());
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
   }
 
   async function cachePrune() {
@@ -130,11 +169,14 @@
 
   function apiGet(path, opts = {}) {
     const { bucket = "search", priority = 1, html = false, isStale = null } = opts;
+    const fresh = opts.fresh ?? state.freshRun;
+    const epoch = freshEpoch;
     const key = `${html ? "h:" : ""}${path}`;
-    const existing = inflight.get(key);
+    const flightKey = `${epoch}:${key}`;
+    const existing = inflight.get(flightKey);
     if (existing) {
-      // Same request already queued: raise its priority if this caller is more urgent
-      const queued = limits[bucket].queue.find((j) => j.key === key);
+      // Same request already queued in this epoch: raise its priority if this caller is more urgent
+      const queued = limits[bucket].queue.find((j) => j.flightKey === flightKey);
       if (queued && priority < queued.priority) {
         queued.priority = priority;
         queued.isStale = isStale;
@@ -142,17 +184,19 @@
       return existing;
     }
     const promise = (async () => {
-      const cached = await cacheGet(key);
-      if (cached) return cached;
+      if (!fresh) {
+        const cached = await cacheGet(key);
+        if (cached) return cached;
+      }
       return new Promise((resolve, reject) => {
-        limits[bucket].queue.push({ path, key, html, priority, isStale, resolve, reject, bucket, seq: ++jobSeq });
+        limits[bucket].queue.push({ path, key, flightKey, epoch, fresh, html, priority, isStale, resolve, reject, bucket, seq: ++jobSeq });
         pump(bucket);
       });
     })();
-    inflight.set(key, promise);
+    inflight.set(flightKey, promise);
     promise.then(
-      () => inflight.delete(key),
-      () => inflight.delete(key)
+      () => inflight.delete(flightKey),
+      () => inflight.delete(flightKey)
     );
     return promise;
   }
@@ -168,7 +212,7 @@
   function pump(bucket) {
     const L = limits[bucket];
     L.queue = L.queue.filter((j) => {
-      if (j.isStale && j.isStale()) {
+      if (j.epoch !== freshEpoch || (j.isStale && j.isStale())) {
         j.reject(new ApiError("cancelled", 0, { cancelled: true }));
         return false;
       }
@@ -217,6 +261,7 @@
     try {
       const res = await fetch(apiBase + job.path, {
         headers: { Accept: job.html ? "application/vnd.github.html+json" : "application/vnd.github+json" },
+        cache: job.fresh ? "no-store" : "default",
         signal: controller.signal,
       });
       const rem = res.headers.get("x-ratelimit-remaining");
@@ -233,34 +278,44 @@
       const data = await res.json().catch(() => null);
 
       if (res.ok) {
-        cacheSet(job.key, data);
+        cacheSet(job.key, data, job.epoch);
         job.resolve(data);
       } else if (isRateLimitedResponse(res, data)) {
         L.remaining = 0;
         const retryAfter = Number(res.headers.get("retry-after"));
         if (retryAfter > 0) L.reset = Math.max(L.reset, Date.now() + retryAfter * 1000);
         if (!L.reset || L.reset < Date.now()) L.reset = Date.now() + 60 * 1000;
-        if (job.bucket === "core") {
+        if (job.epoch !== freshEpoch) {
+          job.reject(new ApiError("cancelled", 0, { cancelled: true }));
+        } else if (job.bucket === "core") {
           job.reject(new ApiError("rate limited", res.status, { rateLimited: true, resetAt: L.reset }));
         } else {
           L.queue.push(job); // retried automatically once the window resets
         }
-      } else if (res.status >= 500 && (job.attempts || 0) < 2) {
+      } else if (res.status >= 500 && (job.attempts || 0) < 2 && job.epoch === freshEpoch) {
         // GitHub search occasionally times out on very large accounts: retry
         job.attempts = (job.attempts || 0) + 1;
         setTimeout(() => {
-          L.queue.push(job);
-          pump(job.bucket);
+          if (job.epoch === freshEpoch) {
+            L.queue.push(job);
+            pump(job.bucket);
+          } else {
+            job.reject(new ApiError("cancelled", 0, { cancelled: true }));
+          }
         }, 800 * job.attempts);
       } else {
         job.reject(new ApiError(data?.message || `GitHub error ${res.status}`, res.status, { errors: data?.errors }));
       }
     } catch {
-      if ((job.attempts || 0) < 2 && navigator.onLine !== false) {
+      if ((job.attempts || 0) < 2 && navigator.onLine !== false && job.epoch === freshEpoch) {
         job.attempts = (job.attempts || 0) + 1;
         setTimeout(() => {
-          L.queue.push(job);
-          pump(job.bucket);
+          if (job.epoch === freshEpoch) {
+            L.queue.push(job);
+            pump(job.bucket);
+          } else {
+            job.reject(new ApiError("cancelled", 0, { cancelled: true }));
+          }
         }, 800 * job.attempts);
       } else {
         job.reject(new ApiError(navigator.onLine === false ? "You appear to be offline" : "Could not reach GitHub", 0));
@@ -549,6 +604,12 @@
     linkedPr: new Map(),       // issue id -> { updatedAt, prs: [{ url, number, repo, title, state }] }
     reviewCheck: new Map(),    // PR id -> { updatedAt, addressed } were requested changes followed by new commits?
     latest: new Map(),         // id -> { updatedAt, text, tone, at } latest activity, fetched for recent items
+    freshRun: false,           // true while a hard restart / fresh focus reload is running
+    lastFreshAt: 0,            // timestamp when the most recent fresh run completed
+    activeFocusId: null,       // currently applied focus mode id
+    armedFocusId: null,        // focus mode queued on the landing page before search
+    focusFetchDone: false,     // true once the targeted focus mode query finishes
+    focusPrefetchLabel: "",    // active focus mode name shown during fresh prefetch
     fatal: false,
   };
 
@@ -614,6 +675,34 @@
     heatmapSub: $("heatmap-sub"),
     heatmapYear: $("heatmap-year"),
     heatmapCountLabel: $("heatmap-count-label"),
+
+    btnHardRestart: $("btn-hard-restart"),
+    focusDd: $("focus-dd"),
+    focusBtn: $("focus-btn"),
+    focusBtnLabel: $("focus-btn-label"),
+    focusMenu: $("focus-menu"),
+    focusStrip: $("focus-strip"),
+    focusArmed: $("focus-armed"),
+
+    modalFocus: $("modal-focus"),
+    modalFocusTitle: $("modal-focus-title"),
+    modalFocusClose: $("modal-focus-close"),
+    focusForm: $("focus-form"),
+    fmName: $("fm-name"),
+    fmRange: $("fm-range"),
+    fmView: $("fm-view"),
+    fmKind: $("fm-kind"),
+    fmStatus: $("fm-status"),
+    fmRole: $("fm-role"),
+    fmPageSize: $("fm-pagesize"),
+    fmRepo: $("fm-repo"),
+    fmRepoList: $("fm-repo-list"),
+    fmText: $("fm-text"),
+    fmFresh: $("fm-fresh"),
+    btnFmUseCurrent: $("btn-fm-use-current"),
+    btnFmDelete: $("btn-fm-delete"),
+    btnFmCancel: $("btn-fm-cancel"),
+    toast: $("toast"),
 
   };
 
@@ -756,16 +845,48 @@
   }
 
   // ── Start tracking a person ─────────────────────────────────────────
-  async function startTracking(username) {
+  async function startTracking(username, opts = {}) {
     const login = parseLogin(username);
     if (!login) return;
+
+    // Pick up any focus mode armed on the landing page
+    let focusMode = opts.focusMode || null;
+    if (!focusMode && !opts.preserveFilters && state.armedFocusId) {
+      focusMode = getFocusMode(state.armedFocusId);
+      state.armedFocusId = null;
+    }
+
+    const isFresh = Boolean(opts.fresh || focusMode?.freshOnApply);
     const gen = ++state.gen;
     const isStale = () => gen !== state.gen;
 
+    if (isFresh && !opts.epochAlreadyBumped) freshEpoch++;
     for (const L of Object.values(limits)) {
       for (const j of L.queue.splice(0)) j.reject(new ApiError("cancelled", 0, { cancelled: true }));
     }
-    flushSnapshotNow();
+    if (isFresh) {
+      clearTimeout(snapshotTimer);
+      snapshotTimer = null;
+    } else {
+      flushSnapshotNow();
+    }
+
+    const nextFilters = focusMode
+      ? { ...focusMode.filters }
+      : opts.preserveFilters
+        ? { ...state.filters }
+        : { ...state.filters };
+    const nextRange = focusMode
+      ? focusMode.dateRange
+      : opts.preserveRange
+        ? state.dateRange
+        : "30d";
+    const nextView = focusMode
+      ? focusMode.viewMode || "feed"
+      : opts.preserveView
+        ? state.viewMode
+        : state.viewMode;
+    const nextPageSize = focusMode && focusMode.pageSize ? Number(focusMode.pageSize) : state.pageSize;
 
     Object.assign(state, {
       login,
@@ -773,12 +894,12 @@
       startedAt: performance.now(),
       syncStartedAt: new Date().toISOString(),
       itemsMap: new Map(),
-      harvesters: makeHarvesters(login),
+      harvesters: makeHarvesters(login, opts.prevScopes || [null]),
       counts: {},
       listReady: false,
       harvestDone: false,
       fromSnapshot: false,
-      scopes: null,
+      scopes: opts.prevScopes || null,
       selfCommented: new Set(),
       feedCommented: new Set(),
       reviewState: new Map(),
@@ -786,10 +907,25 @@
       linkedIssues: new Set(),
       linkedPr: new Map(),
       latest: new Map(),
-      dateRange: "30d",
+      dateRange: nextRange,
+      filters: nextFilters,
+      viewMode: nextView,
+      pageSize: nextPageSize,
+      freshRun: isFresh,
+      activeFocusId: focusMode ? focusMode.id : opts.preserveFilters ? state.activeFocusId : null,
+      focusFetchDone: false,
+      focusPrefetchLabel: focusMode ? focusMode.name : "",
       syncing: true,
       currentPage: 1,
     });
+    if (focusMode && focusMode.pageSize) prefSet("pagesize", String(nextPageSize));
+    dom.filterText.value = state.filters.text || "";
+    const analytics = state.viewMode === "analytics";
+    dom.tabBtnAnalytics.setAttribute("aria-selected", String(analytics));
+    dom.tabBtnFeed.setAttribute("aria-selected", String(!analytics));
+    dom.analyticsView.style.display = analytics ? "block" : "none";
+    dom.feedView.style.display = analytics ? "none" : "block";
+    renderPageSize();
     state.expandedPreviews.clear();
     state.linkCache.clear();
 
@@ -811,28 +947,43 @@
     dom.profileMeta.textContent = "";
     dom.profileAvatar.src = `https://github.com/${encodeURIComponent(login)}.png?size=96`;
     document.title = `@${login} · ghtrack`;
-    setBanner(`Fetching @${login} from GitHub…`, 5);
+    setBanner(
+      isFresh
+        ? (focusMode ? `Fresh reload · fetching ${focusMode.name} from GitHub…` : `Fresh reload · fetching @${login} from GitHub (cache cleared)…`)
+        : `Fetching @${login} from GitHub…`,
+      5
+    );
+    renderFocusUI();
     renderOverview();
     renderAll();
 
-    // Saved copy from an earlier visit: show it instantly, then refresh
-    const snap = await loadSnapshot(login);
-    if (isStale()) return;
-    if (snap && Array.isArray(snap.items) && snap.items.length) {
-      for (const it of snap.items) state.itemsMap.set(it.id, it);
-      for (const id of snap.selfCommented || []) state.selfCommented.add(id);
-      for (const [id, v] of snap.reviewState || []) state.reviewState.set(id, v);
-      for (const [id, v] of snap.reviewCheck || []) state.reviewCheck.set(id, v);
-      for (const id of snap.linkedIssues || []) state.linkedIssues.add(id);
-      for (const [id, v] of snap.linkedPr || []) state.linkedPr.set(id, v);
-      for (const [id, v] of snap.latest || []) state.latest.set(id, v);
-      state.fromSnapshot = true;
-      state.listReady = true;
-      renderAll();
+    // Fresh reload: wipe caches so not a single stale response or snapshot can survive
+    let snap = null;
+    if (isFresh) {
+      if (!opts.cacheAlreadyCleared) {
+        await Promise.all([cacheClear({ keepSnapshots: true }), deleteSnapshot(login)]);
+        if (isStale()) return;
+      }
+    } else {
+      // Saved copy from an earlier visit: show it instantly, then refresh
+      snap = await loadSnapshot(login);
+      if (isStale()) return;
+      if (snap && Array.isArray(snap.items) && snap.items.length) {
+        for (const it of snap.items) state.itemsMap.set(it.id, it);
+        for (const id of snap.selfCommented || []) state.selfCommented.add(id);
+        for (const [id, v] of snap.reviewState || []) state.reviewState.set(id, v);
+        for (const [id, v] of snap.reviewCheck || []) state.reviewCheck.set(id, v);
+        for (const id of snap.linkedIssues || []) state.linkedIssues.add(id);
+        for (const [id, v] of snap.linkedPr || []) state.linkedPr.set(id, v);
+        for (const [id, v] of snap.latest || []) state.latest.set(id, v);
+        state.fromSnapshot = true;
+        state.listReady = true;
+        renderAll();
+      }
     }
 
     // Profile check runs alongside the searches (validates the name, gives join year)
-    const profileP = apiGet(`/users/${encodeURIComponent(login)}`, { bucket: "core", priority: 0 });
+    const profileP = apiGet(`/users/${encodeURIComponent(login)}`, { bucket: "core", priority: 0, fresh: isFresh });
     profileP
       .then((p) => {
         if (isStale()) return;
@@ -855,13 +1006,13 @@
       });
 
     // Accounts hidden from search: reuse the repository groups found last time
-    if (snap?.scopes?.length) {
+    if (!opts.prevScopes && snap?.scopes?.length) {
       state.scopes = snap.scopes;
       state.harvesters = makeHarvesters(login, snap.scopes);
     }
 
     try {
-      await runHarvest(gen, snap, isStale);
+      await runHarvest(gen, snap, isStale, focusMode);
     } catch (err) {
       if (isStale() || err.cancelled) return;
       const hidden = err.status === 422 && (err.errors || []).some((e) => /cannot be searched/i.test(e.message || ""));
@@ -878,7 +1029,7 @@
           state.scopes = chunkRepos(repos);
           state.harvesters = makeHarvesters(login, state.scopes);
           renderProfile();
-          await runHarvest(gen, snap, isStale);
+          await runHarvest(gen, snap, isStale, focusMode);
         } catch (err2) {
           if (isStale() || err2.cancelled) return;
           showFatal(`Could not load GitHub data: ${err2.message}`);
@@ -893,15 +1044,89 @@
       }
     } finally {
       if (!isStale()) {
+        state.freshRun = false;
         dom.btnSearch.disabled = false;
         dom.btnSearch.textContent = "Track";
       }
     }
   }
 
-  async function runHarvest(gen, snap, isStale) {
-    // 1. First 100 of every bucket: the newest list + exact bucket totals
+  async function runFocusPrefetch(mode, isStale) {
+    if (!mode || !hasFocusFilter(mode)) return;
+    const u = state.login;
+    const f = mode.filters;
+    const relPart = f.role === "all" ? `involves:${u}` : `(${bucketExpr(f.role, u)})`;
+    const apiStatus = f.status === "not-planned" ? "not_planned" : f.status;
+    const parts = [
+      relPart,
+      typeQualifier(f.kind),
+      stateQualifier(f.kind, apiStatus),
+      timeQualifier(mode.dateRange),
+      f.repo && f.repo !== "all" ? `repo:${f.repo}` : "",
+      cleanText(f.text),
+    ].filter(Boolean);
+    const baseQ = parts.join(" ");
+    const queries = scopedQueries(baseQ);
+
+    for (const q of queries) {
+      let extra = "";
+      let page = 0;
+      for (let guard = 0; guard < 10; guard++) {
+        page++;
+        const data = await apiGet(searchPath(extra ? `${q} ${extra}` : q, { page }), { priority: 0, isStale, fresh: true });
+        if (isStale()) return;
+        const raw = data.items || [];
+        const items = raw.map(normalize).filter(Boolean);
+        for (const it of items) {
+          if (f.role !== "all") {
+            it.bucket = f.role;
+            delete it.bucketProvisional;
+            state.itemsMap.set(it.id, it);
+          } else if (!state.itemsMap.has(it.id)) {
+            it.bucket = it.author.toLowerCase() === u.toLowerCase() ? "created" : "other";
+            it.bucketProvisional = true;
+            state.itemsMap.set(it.id, it);
+          }
+        }
+        state.listReady = true;
+        scheduleRender();
+        if (raw.length < API_PER_PAGE) break;
+        if (page * API_PER_PAGE >= SEARCH_WINDOW) {
+          extra = `updated:<=${raw[raw.length - 1].updated_at}`;
+          page = 0;
+        }
+      }
+    }
+    state.focusFetchDone = true;
+    state.listReady = true;
+    if (state.freshRun) state.lastFreshAt = Date.now();
+    renderAll();
+    // Immediately pull review decisions & latest activity for fresh open PRs/issues
+    if (f.status === "open" || f.status === "draft") {
+      loadReviewStates(isStale).then(() => {
+        if (isStale()) return;
+        scheduleSnapshot();
+        renderAll();
+      });
+      loadLatestActivity(isStale);
+    }
+    if (f.role === "commented") {
+      loadFeedComments(isStale).then(() => {
+        if (isStale()) return;
+        renderAll();
+      });
+    }
+  }
+
+  async function runHarvest(gen, snap, isStale, focusMode = null) {
+    // 0. If a Focus Mode with filters is active on a fresh run, pull its exact live items FIRST
     state.syncing = true;
+    if (focusMode && hasFocusFilter(focusMode) && state.freshRun) {
+      await runFocusPrefetch(focusMode, isStale);
+      if (isStale()) return;
+    }
+
+    // 1. First 100 of every bucket: the newest list + exact bucket totals
     await Promise.all(state.harvesters.map((h) => firstPages(h, snap, isStale)));
     if (isStale()) return;
     state.syncing = false;
@@ -929,16 +1154,21 @@
       }
     }
     state.harvestDone = true;
+    if (state.freshRun) state.lastFreshAt = Date.now();
     deriveCreatedCounts();
     flushSnapshotNow();
     renderAll();
 
-    // 3. Extra facts, quietly in the background
+    // 3. Extra facts, quietly in the background (still fresh during a hard restart run)
     await loadFeedComments(isStale);
     if (isStale()) return;
     renderAll();
     await loadSelfComments(isStale);
     if (isStale()) return;
+    if (state.freshRun) {
+      state.lastFreshAt = Date.now();
+      state.freshRun = false;
+    }
     flushSnapshotNow();
     renderAll();
   }
@@ -1379,6 +1609,7 @@
   function mergeItems(items, bucket) {
     for (const it of items) {
       it.bucket = bucket;
+      delete it.bucketProvisional;
       state.itemsMap.set(it.id, it);
     }
     scheduleSnapshot();
@@ -1552,13 +1783,23 @@
     if (!state.login || state.fatal) return;
     const total = lifetimeTotal();
     const loaded = state.itemsMap.size;
+    if (state.freshRun && state.focusPrefetchLabel && !state.focusFetchDone) {
+      return setBanner(`Fresh reload · fetching ${state.focusPrefetchLabel} from GitHub…`, 18);
+    }
     if (state.syncing && state.fromSnapshot) return setBanner(`Saved copy · checking GitHub for updates (${fmt(loaded)} items ready to browse)`, 60);
     if (!state.listReady && loaded && !state.fromSnapshot) return setBanner(`Loading · ${fmt(loaded)} items so far`, 30);
-    if (!state.listReady) return setBanner(state.fromSnapshot ? "Showing saved copy · checking GitHub for updates…" : `Fetching @${state.login} from GitHub…`, state.fromSnapshot ? 60 : 5);
+    if (!state.listReady) return setBanner(state.freshRun ? `Fresh reload · fetching @${state.login} from GitHub (cache cleared)…` : state.fromSnapshot ? "Showing saved copy · checking GitHub for updates…" : `Fetching @${state.login} from GitHub…`, state.fromSnapshot ? 60 : 5);
     if (state.harvestDone || (total !== undefined && loaded >= total)) {
+      if (state.lastFreshAt) {
+        const at = new Date(state.lastFreshAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        return setBanner(`Fresh from GitHub · ${fmt(loaded)} items · updated ${at}`, 100, "done");
+      }
       return setBanner(`Up to date · ${fmt(loaded)} items`, 100, "done");
     }
     const pct = total ? Math.max(5, Math.min(99, Math.round((loaded / total) * 100))) : 10;
+    if (state.focusFetchDone && state.activeFocusId && state.focusPrefetchLabel) {
+      return setBanner(`Fresh ${state.focusPrefetchLabel} ready · loading full history (${fmt(loaded)} of ${fmt(total)})`, pct);
+    }
     setBanner(`Loading history · ${fmt(loaded)} of ${fmt(total)}`, pct);
   }
 
@@ -1809,7 +2050,7 @@
     if (skip !== "kind" && f.kind !== "all" && i.kind !== f.kind) return false;
     if (skip !== "status" && f.status !== "all" && i.status !== f.status) return false;
     if (skip !== "role" && f.role !== "all" && !hasRole(i, f.role)) return false;
-    if (skip !== "repo" && f.repo !== "all" && i.repo !== f.repo) return false;
+    if (skip !== "repo" && f.repo !== "all" && i.repo.toLowerCase() !== f.repo.toLowerCase()) return false;
     return true;
   }
 
@@ -1866,7 +2107,11 @@
 
     const forRepo = facet("repo");
     const repos = Array.from(countBy(forRepo, (i) => i.repo).entries()).sort((a, b) => b[1] - a[1]);
-    if (f.repo !== "all" && !repos.some(([r]) => r === f.repo)) repos.unshift([f.repo, 0]);
+    if (f.repo !== "all") {
+      const match = repos.find(([r]) => r.toLowerCase() === f.repo.toLowerCase());
+      if (match) f.repo = match[0];
+      else repos.unshift([f.repo, 0]);
+    }
     repoDd.set({
       options: [{ value: "all", label: "All repositories", short: "All", count: forRepo.length }, ...repos.map(([r, n]) => ({ value: r, label: r, short: r.split("/")[1] || r, count: n }))],
       value: f.repo,
@@ -1887,7 +2132,7 @@
     if (f.kind !== "all") items = items.filter((i) => i.kind === f.kind);
     if (f.status !== "all") items = items.filter((i) => i.status === f.status);
     if (f.role !== "all") items = items.filter((i) => hasRole(i, f.role));
-    if (f.repo !== "all") items = items.filter((i) => i.repo === f.repo);
+    if (f.repo !== "all") items = items.filter((i) => i.repo.toLowerCase() === f.repo.toLowerCase());
     const q = f.text.toLowerCase().trim();
     if (q) {
       const num = q.replace(/^#/, "");
@@ -1899,6 +2144,11 @@
 
   function onFiltersChanged() {
     state.currentPage = 1;
+    if (state.activeFocusId) {
+      const m = getFocusMode(state.activeFocusId);
+      if (!m || !focusMatchesCurrent(m)) state.activeFocusId = null;
+    }
+    renderFocusUI();
     renderAll();
   }
 
@@ -2003,7 +2253,8 @@
     const totalPages = Math.ceil(total / state.pageSize);
     const start = (state.currentPage - 1) * state.pageSize + 1;
     const end = Math.min(state.currentPage * state.pageSize, total);
-    dom.pagerCount.textContent = `${fmt(start)}–${fmt(end)} of ${fmt(total)}${loadedEverything() ? "" : " so far"}`;
+    const isExact = loadedEverything() || (state.focusFetchDone && Boolean(state.activeFocusId));
+    dom.pagerCount.textContent = `${fmt(start)}–${fmt(end)} of ${fmt(total)}${isExact ? "" : " so far"}`;
     dom.pagerPrev.disabled = state.currentPage <= 1;
     dom.pagerNext.disabled = state.currentPage >= totalPages;
     if (totalPages > 1) {
@@ -3041,6 +3292,11 @@
     dom.tabBtnFeed.setAttribute("aria-selected", String(!analytics));
     dom.analyticsView.style.display = analytics ? "block" : "none";
     dom.feedView.style.display = analytics ? "none" : "block";
+    if (state.activeFocusId) {
+      const m = getFocusMode(state.activeFocusId);
+      if (!m || !focusMatchesCurrent(m)) state.activeFocusId = null;
+      renderFocusUI();
+    }
     renderAll();
   }
   dom.tabBtnFeed.addEventListener("click", () => switchView("feed"));
@@ -3079,6 +3335,549 @@
   dom.searchInput.addEventListener("input", () => {
     dom.inputClear.style.display = dom.searchInput.value ? "block" : "none";
   });
+  // ── Toast Feedback ──────────────────────────────────────────────────
+  let toastTimer = null;
+  function showToast(msg, ms = 2600) {
+    if (!dom.toast) return;
+    dom.toast.textContent = msg;
+    dom.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      dom.toast.hidden = true;
+    }, ms);
+  }
+
+  // ── Hard Restart (clears all app & browser fetch caches) ────────────
+  async function hardRestart() {
+    const icon = dom.btnHardRestart?.querySelector(".restart-icon");
+    dom.btnHardRestart?.classList.add("is-busy");
+    icon?.classList.add("spin");
+    closeFocusMenu();
+    closeThemeMenu();
+
+    try {
+      clearTimeout(snapshotTimer);
+      snapshotTimer = null;
+      freshEpoch++;
+      for (const L of Object.values(limits)) {
+        for (const j of L.queue.splice(0)) j.reject(new ApiError("cancelled", 0, { cancelled: true }));
+      }
+      await cacheClear({ keepSnapshots: false });
+
+      if (state.login) {
+        showToast("Cache cleared — fetching fresh data from GitHub");
+        const prevScopes = state.scopes;
+        await startTracking(state.login, {
+          fresh: true,
+          preserveView: true,
+          preserveFilters: true,
+          preserveRange: true,
+          prevScopes,
+          epochAlreadyBumped: true,
+          cacheAlreadyCleared: true,
+        });
+      } else {
+        showToast("Cache cleared — reloading fresh page…", 1800);
+        if ("serviceWorker" in navigator) {
+          try {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map((r) => r.unregister()));
+          } catch {
+            /* ignore */
+          }
+        }
+        const u = new URL(window.location.href);
+        u.searchParams.set("_r", String(Date.now()));
+        window.location.replace(u.toString());
+        return;
+      }
+    } finally {
+      setTimeout(() => {
+        dom.btnHardRestart?.classList.remove("is-busy");
+        icon?.classList.remove("spin");
+      }, 450);
+    }
+  }
+  dom.btnHardRestart?.addEventListener("click", hardRestart);
+
+  // ── Focus Modes (custom saved filter presets + fresh reload) ───────
+  const FOCUS_KEY = "focus_modes";
+  const FOCUS_INIT_KEY = "focus_init";
+  const ICON_PLUS = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>`;
+  const ICON_EDIT = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11.2 2.8l2 2L5 13H3v-2l8.2-8.2z"/></svg>`;
+  const ICON_TRASH = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4"/></svg>`;
+  const ICON_RESET = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>`;
+  const ICON_TARGET = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2"/></svg>`;
+
+  function normalizeFocusMode(m) {
+    if (!m || !m.id || !m.name) return null;
+    const f = m.filters || {};
+    const kind = ["all", "pr", "issue"].includes(f.kind) ? f.kind : "all";
+    const allowedStatuses = statusOptionsForKind(kind).map((o) => o.value);
+    const status = allowedStatuses.includes(f.status) ? f.status : "all";
+    const role = ["all", ...REL_ORDER].includes(f.role) ? f.role : "all";
+    const repo = (f.repo || "").trim() || "all";
+    const text = (f.text || "").trim();
+    const dateRange = m.dateRange && (RANGE_DAYS[m.dateRange] || m.dateRange === "all" || /^y\d{4}$/.test(m.dateRange)) ? m.dateRange : "all";
+    const viewMode = m.viewMode === "analytics" ? "analytics" : "feed";
+    const ps = Number(m.pageSize);
+    const pageSize = ps >= 1 && ps <= 1000 ? Math.round(ps) : "";
+    return {
+      id: String(m.id),
+      name: String(m.name).trim().slice(0, 48),
+      dateRange,
+      viewMode,
+      pageSize,
+      freshOnApply: m.freshOnApply !== false,
+      filters: { kind, status, role, repo, text },
+    };
+  }
+
+  function loadFocusModes() {
+    if (prefGet(FOCUS_INIT_KEY, "") !== "1") {
+      const starter = [
+        {
+          id: "default-open-prs",
+          name: "Open PRs (all time)",
+          dateRange: "all",
+          viewMode: "feed",
+          pageSize: "",
+          freshOnApply: true,
+          filters: { kind: "pr", status: "open", role: "created", repo: "all", text: "" },
+        },
+      ];
+      prefSet(FOCUS_KEY, JSON.stringify(starter));
+      prefSet(FOCUS_INIT_KEY, "1");
+      return starter;
+    }
+    try {
+      const parsed = JSON.parse(prefGet(FOCUS_KEY, "[]"));
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map(normalizeFocusMode).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  function saveFocusModes(list) {
+    prefSet(FOCUS_KEY, JSON.stringify(list));
+    renderFocusUI();
+  }
+
+  function getFocusMode(id) {
+    return loadFocusModes().find((m) => m.id === id) || null;
+  }
+
+  function hasFocusFilter(mode) {
+    if (!mode) return false;
+    const f = mode.filters;
+    return f.kind !== "all" || f.status !== "all" || f.role !== "all" || (f.repo && f.repo !== "all") || Boolean(f.text) || mode.dateRange !== "all";
+  }
+
+  function rangeLabel(val) {
+    if (!val || val === "all") return "All time";
+    const match = RANGES.find(([v]) => v === val);
+    if (match) return match[1];
+    const y = /^y(\d{4})$/.exec(val);
+    return y ? y[1] : val;
+  }
+
+  function statusOptionsForKind(kind) {
+    const opts = [
+      { value: "all", label: "Any status" },
+      { value: "open", label: "Open" },
+    ];
+    if (kind !== "issue") {
+      opts.push({ value: "draft", label: kind === "all" ? "Draft (PR)" : "Draft" });
+      opts.push({ value: "merged", label: kind === "all" ? "Merged (PR)" : "Merged" });
+    }
+    opts.push({ value: "closed", label: "Closed" });
+    if (kind !== "pr") {
+      opts.push({ value: "not-planned", label: kind === "all" ? "Not planned (issue)" : "Not planned" });
+    }
+    return opts;
+  }
+
+  function focusSummary(m) {
+    const parts = [];
+    if (m.viewMode === "analytics") parts.push("Analytics");
+    if (m.filters.kind === "pr") parts.push("PRs");
+    else if (m.filters.kind === "issue") parts.push("Issues");
+    if (m.filters.status !== "all") {
+      const s = { open: "Open", draft: "Draft", merged: "Merged", closed: "Closed", "not-planned": "Not planned" }[m.filters.status];
+      if (s) parts.push(s);
+    }
+    if (m.filters.role !== "all") parts.push(ROLE_TEXT[m.filters.role] || m.filters.role);
+    parts.push(rangeLabel(m.dateRange));
+    if (m.filters.repo && m.filters.repo !== "all") parts.push(m.filters.repo);
+    if (m.filters.text) parts.push(`"${m.filters.text}"`);
+    if (m.pageSize) parts.push(`${m.pageSize}/pg`);
+    return parts.join(" · ");
+  }
+
+  function focusMatchesCurrent(m) {
+    if (!m) return false;
+    const f = state.filters;
+    const mf = m.filters;
+    return (
+      state.dateRange === m.dateRange &&
+      state.viewMode === (m.viewMode || "feed") &&
+      f.kind === mf.kind &&
+      f.status === mf.status &&
+      f.role === mf.role &&
+      (f.repo || "all").toLowerCase() === (mf.repo || "all").toLowerCase() &&
+      (f.text || "").trim().toLowerCase() === (mf.text || "").trim().toLowerCase() &&
+      (!m.pageSize || state.pageSize === Number(m.pageSize))
+    );
+  }
+
+  function closeFocusMenu() {
+    dom.focusDd?.classList.remove("open");
+    dom.focusBtn?.setAttribute("aria-expanded", "false");
+  }
+
+  function renderFocusUI() {
+    const modes = loadFocusModes();
+    const activeMode = state.login && state.activeFocusId ? modes.find((m) => m.id === state.activeFocusId) : null;
+    const armedMode = !state.login && state.armedFocusId ? modes.find((m) => m.id === state.armedFocusId) : null;
+    const currentLabelMode = activeMode || armedMode;
+
+    // Header button state
+    if (dom.focusBtn && dom.focusBtnLabel) {
+      dom.focusBtn.classList.toggle("active", Boolean(currentLabelMode));
+      dom.focusBtnLabel.textContent = currentLabelMode ? currentLabelMode.name : "Focus";
+      dom.focusBtn.title = currentLabelMode
+        ? `Focus mode: ${currentLabelMode.name} (${focusSummary(currentLabelMode)})`
+        : "Focus modes — save and apply filter presets with fresh data";
+    }
+
+    // Header dropdown menu
+    if (dom.focusMenu) {
+      const listHtml = modes.length
+        ? modes
+            .map((m) => {
+              const isActive = (activeMode && activeMode.id === m.id) || (armedMode && armedMode.id === m.id);
+              return `<div class="fm-row ${isActive ? "is-active" : ""}">
+                <button type="button" class="fm-apply" data-fm-apply="${escapeHtml(m.id)}" title="${escapeHtml(`${m.name} — ${focusSummary(m)}${m.freshOnApply ? " (always refreshes fresh)" : ""}`)}">
+                  <span class="fm-row-top">
+                    ${m.freshOnApply ? `<span class="fm-fresh-dot" title="Auto hard-restart & fresh fetch"></span>` : ""}
+                    <span class="fm-row-name">${escapeHtml(m.name)}</span>
+                  </span>
+                  <span class="fm-row-desc">${escapeHtml(focusSummary(m))}</span>
+                </button>
+                <button type="button" class="fm-icon-btn" data-fm-edit="${escapeHtml(m.id)}" aria-label="Edit ${escapeHtml(m.name)}" title="Edit mode">${ICON_EDIT}</button>
+                <button type="button" class="fm-icon-btn danger" data-fm-del="${escapeHtml(m.id)}" aria-label="Delete ${escapeHtml(m.name)}" title="Delete mode">${ICON_TRASH}</button>
+              </div>`;
+            })
+            .join("")
+        : `<div class="fm-menu-empty">No focus modes yet.<br />Save any filter preset for one-click access.</div>`;
+
+      dom.focusMenu.innerHTML = `
+        <div class="fm-menu-head">
+          <span>Focus modes</span>
+          <span class="muted" style="font-weight:500;text-transform:none;letter-spacing:0">${state.login ? "Click to apply" : "Arm for next search"}</span>
+        </div>
+        <div class="fm-menu-list">${listHtml}</div>
+        <div class="fm-menu-sep"></div>
+        <button type="button" class="fm-menu-action" data-fm-new>${ICON_PLUS}<span>New focus mode</span></button>
+        ${currentLabelMode ? `<button type="button" class="fm-menu-action muted-act" data-fm-exit>${ICON_RESET}<span>Exit focus mode</span></button>` : ""}
+      `;
+    }
+
+    // Dashboard 1-click strip
+    if (dom.focusStrip) {
+      if (!modes.length) {
+        dom.focusStrip.hidden = true;
+      } else {
+        dom.focusStrip.hidden = false;
+        dom.focusStrip.innerHTML = `
+          <span class="focus-strip-label">${ICON_TARGET}Focus</span>
+          ${modes
+            .map((m) => {
+              const isActive = activeMode && activeMode.id === m.id;
+              return `<button type="button" class="focus-pill ${isActive ? "active" : ""}" data-fm-apply="${escapeHtml(m.id)}" title="${escapeHtml(`${focusSummary(m)}${m.freshOnApply ? " · Hard restart & fresh fetch" : ""}`)}">
+                ${m.freshOnApply ? `<span class="fp-bolt" aria-hidden="true"></span>` : ""}
+                <span>${escapeHtml(m.name)}</span>
+              </button>`;
+            })
+            .join("")}
+          <button type="button" class="focus-pill-add" data-fm-new title="Create a new focus mode">${ICON_PLUS}<span>New</span></button>
+        `;
+      }
+    }
+
+    // Landing armed chip
+    if (dom.focusArmed) {
+      if (armedMode) {
+        dom.focusArmed.hidden = false;
+        dom.focusArmed.innerHTML = `<span class="focus-armed-chip">
+          <span>Focus ready: ${escapeHtml(armedMode.name)} · ${escapeHtml(focusSummary(armedMode))}</span>
+          <button type="button" data-fm-exit aria-label="Clear armed focus mode" title="Clear armed mode">✕</button>
+        </span>`;
+      } else {
+        dom.focusArmed.hidden = true;
+        dom.focusArmed.innerHTML = "";
+      }
+    }
+  }
+
+  async function applyFocusMode(mode) {
+    if (!mode) return;
+    closeFocusMenu();
+    if (!state.login) {
+      state.armedFocusId = mode.id;
+      renderFocusUI();
+      showToast(`"${mode.name}" ready — search a username to launch`);
+      dom.searchInput.focus();
+      return;
+    }
+
+    state.activeFocusId = mode.id;
+    renderFocusUI();
+
+    if (mode.freshOnApply) {
+      showToast(`Launching "${mode.name}" — fetching fresh from GitHub`);
+      clearTimeout(snapshotTimer);
+      snapshotTimer = null;
+      freshEpoch++;
+      for (const L of Object.values(limits)) {
+        for (const j of L.queue.splice(0)) j.reject(new ApiError("cancelled", 0, { cancelled: true }));
+      }
+      const prevScopes = state.scopes;
+      await Promise.all([cacheClear({ keepSnapshots: true }), deleteSnapshot(state.login)]);
+      await startTracking(state.login, {
+        fresh: true,
+        focusMode: mode,
+        prevScopes,
+        epochAlreadyBumped: true,
+        cacheAlreadyCleared: true,
+      });
+    } else {
+      state.dateRange = mode.dateRange;
+      state.filters = { ...mode.filters };
+      dom.filterText.value = state.filters.text || "";
+      if (mode.pageSize) {
+        state.pageSize = Number(mode.pageSize);
+        prefSet("pagesize", String(state.pageSize));
+        renderPageSize();
+      }
+      state.focusFetchDone = false;
+      state.focusPrefetchLabel = mode.name;
+      state.currentPage = 1;
+      switchView(mode.viewMode || "feed");
+      renderFocusUI();
+      showToast(`Applied "${mode.name}"`);
+    }
+  }
+
+  function exitFocusMode() {
+    closeFocusMenu();
+    state.activeFocusId = null;
+    state.armedFocusId = null;
+    state.focusFetchDone = false;
+    state.focusPrefetchLabel = "";
+    if (state.login) {
+      Object.assign(state.filters, { kind: "all", status: "all", role: "all", repo: "all", text: "" });
+      dom.filterText.value = "";
+      state.dateRange = "30d";
+      state.currentPage = 1;
+      renderAll();
+    }
+    renderFocusUI();
+  }
+
+  function deleteFocusMode(id) {
+    const modes = loadFocusModes();
+    const target = modes.find((m) => m.id === id);
+    if (!target) return;
+    saveFocusModes(modes.filter((m) => m.id !== id));
+    if (state.activeFocusId === id) state.activeFocusId = null;
+    if (state.armedFocusId === id) state.armedFocusId = null;
+    renderFocusUI();
+    showToast(`Deleted "${target.name}"`);
+  }
+
+  // Focus Mode Builder Modal
+  let editingFocusId = null;
+
+  function populateFocusRangeSelect(selected) {
+    const years = yearsAvailable();
+    const yearOpts = [...years];
+    if (/^y\d{4}$/.test(selected)) {
+      const sy = Number(selected.slice(1));
+      if (!yearOpts.includes(sy)) yearOpts.push(sy);
+    }
+    yearOpts.sort((a, b) => b - a);
+    dom.fmRange.innerHTML = [
+      ...RANGES.map(([v, l]) => `<option value="${v}">${escapeHtml(l)}</option>`),
+      ...yearOpts.map((y) => `<option value="y${y}">${y}</option>`),
+    ].join("");
+    dom.fmRange.value = selected || "all";
+  }
+
+  function populateFocusStatusSelect(kind, selected) {
+    const opts = statusOptionsForKind(kind);
+    dom.fmStatus.innerHTML = opts.map((o) => `<option value="${o.value}">${escapeHtml(o.label)}</option>`).join("");
+    dom.fmStatus.value = opts.some((o) => o.value === selected) ? selected : "all";
+  }
+
+  function populateFocusRepoDatalist() {
+    const repos = Array.from(new Set(Array.from(state.itemsMap.values()).map((i) => i.repo))).sort();
+    dom.fmRepoList.innerHTML = repos.map((r) => `<option value="${escapeHtml(r)}"></option>`).join("");
+  }
+
+  function fillFocusForm(data) {
+    dom.fmName.value = data.name || "";
+    populateFocusRangeSelect(data.dateRange || "all");
+    dom.fmView.value = data.viewMode || "feed";
+    dom.fmKind.value = data.filters?.kind || "all";
+    populateFocusStatusSelect(dom.fmKind.value, data.filters?.status || "all");
+    dom.fmRole.value = data.filters?.role || "all";
+    dom.fmPageSize.value = data.pageSize ? String(data.pageSize) : "";
+    dom.fmRepo.value = data.filters?.repo && data.filters.repo !== "all" ? data.filters.repo : "";
+    dom.fmText.value = data.filters?.text || "";
+    dom.fmFresh.checked = data.freshOnApply !== false;
+  }
+
+  function openFocusModal(mode = null) {
+    closeFocusMenu();
+    closeThemeMenu();
+    populateFocusRepoDatalist();
+    if (mode) {
+      editingFocusId = mode.id;
+      dom.modalFocusTitle.textContent = "Edit focus mode";
+      dom.btnFmDelete.hidden = false;
+      fillFocusForm(mode);
+    } else {
+      editingFocusId = null;
+      dom.modalFocusTitle.textContent = "New focus mode";
+      dom.btnFmDelete.hidden = true;
+      // Prefill with current active filters if tracking a user
+      const prefill = state.login
+        ? {
+            name: "",
+            dateRange: state.dateRange,
+            viewMode: state.viewMode,
+            pageSize: "",
+            freshOnApply: true,
+            filters: { ...state.filters },
+          }
+        : {
+            name: "",
+            dateRange: "all",
+            viewMode: "feed",
+            pageSize: "",
+            freshOnApply: true,
+            filters: { kind: "pr", status: "open", role: "created", repo: "all", text: "" },
+          };
+      fillFocusForm(prefill);
+    }
+    dom.btnFmUseCurrent.hidden = !state.login;
+    dom.modalFocus.hidden = false;
+    setTimeout(() => dom.fmName.focus(), 0);
+  }
+
+  function closeFocusModal() {
+    dom.modalFocus.hidden = true;
+    editingFocusId = null;
+  }
+
+  dom.focusBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeThemeMenu();
+    const open = !dom.focusDd.classList.contains("open");
+    dom.focusDd.classList.toggle("open", open);
+    dom.focusBtn.setAttribute("aria-expanded", String(open));
+  });
+  dom.fmKind?.addEventListener("change", () => {
+    populateFocusStatusSelect(dom.fmKind.value, dom.fmStatus.value);
+  });
+  dom.btnFmUseCurrent?.addEventListener("click", () => {
+    fillFocusForm({
+      name: dom.fmName.value,
+      dateRange: state.dateRange,
+      viewMode: state.viewMode,
+      pageSize: dom.fmPageSize.value,
+      freshOnApply: dom.fmFresh.checked,
+      filters: { ...state.filters },
+    });
+  });
+  dom.btnFmDelete?.addEventListener("click", () => {
+    if (!editingFocusId) return;
+    const id = editingFocusId;
+    closeFocusModal();
+    deleteFocusMode(id);
+  });
+  dom.modalFocusClose?.addEventListener("click", closeFocusModal);
+  dom.btnFmCancel?.addEventListener("click", closeFocusModal);
+  dom.modalFocus?.addEventListener("click", (e) => {
+    if (e.target === dom.modalFocus) closeFocusModal();
+  });
+
+  dom.focusForm?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = dom.fmName.value.trim();
+    if (!name) {
+      dom.fmName.focus();
+      return;
+    }
+    const rawPs = Number(dom.fmPageSize.value);
+    const pageSize = rawPs >= 1 && rawPs <= 1000 ? Math.round(rawPs) : "";
+    const repoRaw = dom.fmRepo.value.trim();
+    const mode = normalizeFocusMode({
+      id: editingFocusId || `fm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      dateRange: dom.fmRange.value,
+      viewMode: dom.fmView.value,
+      pageSize,
+      freshOnApply: dom.fmFresh.checked,
+      filters: {
+        kind: dom.fmKind.value,
+        status: dom.fmStatus.value,
+        role: dom.fmRole.value,
+        repo: repoRaw || "all",
+        text: dom.fmText.value.trim(),
+      },
+    });
+    if (!mode) return;
+    const list = loadFocusModes();
+    const idx = list.findIndex((m) => m.id === mode.id);
+    if (idx >= 0) list[idx] = mode;
+    else list.push(mode);
+    saveFocusModes(list);
+    closeFocusModal();
+    showToast(idx >= 0 ? `Updated "${mode.name}"` : `Saved "${mode.name}"`);
+  });
+
+  // Delegated clicks for focus menu, dashboard focus strip, and landing armed chip
+  document.addEventListener("click", (e) => {
+    if (dom.focusDd && !dom.focusDd.contains(e.target)) closeFocusMenu();
+    const applyBtn = e.target.closest("[data-fm-apply]");
+    if (applyBtn) {
+      const m = getFocusMode(applyBtn.dataset.fmApply);
+      if (m) applyFocusMode(m);
+      return;
+    }
+    const editBtn = e.target.closest("[data-fm-edit]");
+    if (editBtn) {
+      const m = getFocusMode(editBtn.dataset.fmEdit);
+      if (m) openFocusModal(m);
+      return;
+    }
+    const delBtn = e.target.closest("[data-fm-del]");
+    if (delBtn) {
+      deleteFocusMode(delBtn.dataset.fmDel);
+      return;
+    }
+    if (e.target.closest("[data-fm-new]")) {
+      openFocusModal(null);
+      return;
+    }
+    if (e.target.closest("[data-fm-exit]")) {
+      exitFocusMode();
+    }
+  });
+
   // ── Theme: System / Light / Dark ────────────────────────────────────
   const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
   function effectiveTheme() {
@@ -3117,6 +3916,7 @@
   };
   themeBtn.addEventListener("click", (e) => {
     e.stopPropagation();
+    closeFocusMenu();
     const open = !themeRoot.classList.contains("open");
     themeRoot.classList.toggle("open", open);
     themeBtn.setAttribute("aria-expanded", String(open));
@@ -3144,6 +3944,8 @@
     }
     if (e.key === "Escape") {
       closeThemeMenu();
+      closeFocusMenu();
+      if (dom.modalFocus && !dom.modalFocus.hidden) closeFocusModal();
       for (const d of openDropdowns) d.close();
     }
   });
@@ -3163,8 +3965,16 @@
   }
 
   async function init() {
+    // Strip any cache-busting ?_r= param left by a landing-page hard restart
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("_r")) {
+      params.delete("_r");
+      const qs = params.toString();
+      history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`);
+    }
     applyTheme(prefGet("theme", "system"));
     renderRecent();
+    renderFocusUI();
     const yearEl = $("year");
     if (yearEl) yearEl.textContent = String(new Date().getFullYear());
     initCharts();
@@ -3174,7 +3984,6 @@
     cachePrune();
     window.addEventListener("pagehide", flushSnapshotNow);
     await detectLocalProxy();
-    const params = new URLSearchParams(window.location.search);
     const initialName = params.get("name") || params.get("u") || "";
     if (initialName) startTracking(initialName);
   }

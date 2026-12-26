@@ -34,12 +34,28 @@
         </div>
       </form>
 
-      <div class="theme" id="theme">
-        <button type="button" class="theme-btn" id="theme-btn" aria-haspopup="menu" aria-expanded="false" aria-label="Theme"></button>
-        <div class="theme-menu" role="menu">
-          <button type="button" role="menuitemradio" data-theme-choice="system"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.75" y="2.75" width="12.5" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11.5V14" stroke-linecap="round"/></svg>System<svg class="ck" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></button>
-          <button type="button" role="menuitemradio" data-theme-choice="light"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.06 1.06M11.54 11.54l1.06 1.06M3.4 12.6l1.06-1.06M11.54 4.46l1.06-1.06"/></svg>Light<svg class="ck" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></button>
-          <button type="button" role="menuitemradio" data-theme-choice="dark"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M13.5 9.6A5.75 5.75 0 016.4 2.5a5.75 5.75 0 107.1 7.1z"/></svg>Dark<svg class="ck" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></button>
+      <div class="header-actions">
+        <div class="focus-dd" id="focus-dd">
+          <button type="button" class="hdr-btn" id="focus-btn" aria-haspopup="menu" aria-expanded="false" aria-label="Focus modes" title="Focus modes — save and apply filter presets with fresh data">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2"/><path d="M8 1.25v1.5M8 13.25v1.5M1.25 8h1.5M13.25 8h1.5"/></svg>
+            <span class="hdr-label" id="focus-btn-label">Focus</span>
+            <svg class="hdr-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
+          </button>
+          <div class="focus-menu" id="focus-menu" role="menu"></div>
+        </div>
+
+        <button type="button" class="hdr-btn hdr-restart" id="btn-hard-restart" aria-label="Hard restart" title="Hard restart — clear all cache and fetch fresh from GitHub">
+          <svg class="restart-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>
+          <span class="hdr-label">Hard restart</span>
+        </button>
+
+        <div class="theme" id="theme">
+          <button type="button" class="theme-btn" id="theme-btn" aria-haspopup="menu" aria-expanded="false" aria-label="Theme"></button>
+          <div class="theme-menu" role="menu">
+            <button type="button" role="menuitemradio" data-theme-choice="system"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.75" y="2.75" width="12.5" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11.5V14" stroke-linecap="round"/></svg>System<svg class="ck" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></button>
+            <button type="button" role="menuitemradio" data-theme-choice="light"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.06 1.06M11.54 11.54l1.06 1.06M3.4 12.6l1.06-1.06M11.54 4.46l1.06-1.06"/></svg>Light<svg class="ck" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></button>
+            <button type="button" role="menuitemradio" data-theme-choice="dark"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M13.5 9.6A5.75 5.75 0 016.4 2.5a5.75 5.75 0 107.1 7.1z"/></svg>Dark<svg class="ck" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></button>
+          </div>
         </div>
       </div>
     </div>
@@ -59,6 +75,7 @@
         <button type="submit" id="btn-search" class="btn btn-primary">Track</button>
       </form>
       <p class="hero-hint">Or paste a profile link — it starts on its own.</p>
+      <div class="focus-armed" id="focus-armed" hidden></div>
       <div class="recent" id="recent" hidden></div>
     </section>
 
@@ -112,6 +129,8 @@
         <span id="stream-text">Loading…</span>
         <div class="sync-bar"><div class="sync-fill" id="stream-progress-fill"></div></div>
       </div>
+
+      <div class="focus-strip" id="focus-strip" hidden aria-label="Saved focus modes"></div>
 
       <div class="kpis" id="telemetry-bar">
         <button type="button" class="kpi" data-card="total" title="Show everything">
@@ -277,6 +296,111 @@
       <span>Uses GitHub's public API · Not affiliated with GitHub · Your data stays on your device</span>
     </div>
   </footer>
+
+  <!-- Focus Mode Modal -->
+  <div class="modal-overlay" id="modal-focus" role="dialog" aria-modal="true" aria-labelledby="modal-focus-title" hidden>
+    <div class="modal-card modal-focus-card">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="modal-focus-title">New focus mode</h2>
+          <p class="modal-sub">Save any filter combination for one-click access.</p>
+        </div>
+        <button type="button" class="modal-close" id="modal-focus-close" aria-label="Close">✕</button>
+      </div>
+      <form id="focus-form" autocomplete="off">
+        <div class="modal-body focus-form-grid">
+          <div class="field span-2">
+            <label for="fm-name">Mode name</label>
+            <input id="fm-name" type="text" maxlength="48" placeholder="e.g. My open PRs" required />
+          </div>
+
+          <div class="field">
+            <label for="fm-range">Time range</label>
+            <select id="fm-range"></select>
+          </div>
+
+          <div class="field">
+            <label for="fm-view">Tab</label>
+            <select id="fm-view">
+              <option value="feed">Activity</option>
+              <option value="analytics">Analytics</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="fm-kind">Type</label>
+            <select id="fm-kind">
+              <option value="all">All types</option>
+              <option value="pr">Pull requests</option>
+              <option value="issue">Issues</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="fm-status">Status</label>
+            <select id="fm-status"></select>
+          </div>
+
+          <div class="field">
+            <label for="fm-role">Role</label>
+            <select id="fm-role">
+              <option value="all">Any role</option>
+              <option value="created">Created</option>
+              <option value="assigned">Assigned</option>
+              <option value="reviewed">Reviewed</option>
+              <option value="commented">Commented</option>
+              <option value="other">Mentioned / other</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="fm-pagesize">Items per page</label>
+            <input id="fm-pagesize" type="number" min="1" max="1000" inputmode="numeric" list="fm-pagesize-list" placeholder="Keep current" />
+            <datalist id="fm-pagesize-list">
+              <option value="25"></option>
+              <option value="50"></option>
+              <option value="100"></option>
+              <option value="150"></option>
+              <option value="250"></option>
+              <option value="500"></option>
+            </datalist>
+          </div>
+
+          <div class="field span-2">
+            <label for="fm-repo">Repository <span class="muted">(optional)</span></label>
+            <input id="fm-repo" type="text" list="fm-repo-list" placeholder="All repositories (or e.g. owner/repo)" spellcheck="false" autocapitalize="off" />
+            <datalist id="fm-repo-list"></datalist>
+          </div>
+
+          <div class="field span-2">
+            <label for="fm-text">Search text <span class="muted">(optional)</span></label>
+            <input id="fm-text" type="text" placeholder="Keywords or #number" spellcheck="false" />
+          </div>
+
+          <label class="toggle-row span-2" for="fm-fresh">
+            <input id="fm-fresh" type="checkbox" checked />
+            <span>
+              <strong>Hard restart &amp; fetch fresh from GitHub</strong>
+              <small>Clears saved cache and loads live data every time you click this mode.</small>
+            </span>
+          </label>
+        </div>
+
+        <div class="modal-footer focus-modal-footer">
+          <div class="modal-footer-left">
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-fm-use-current" hidden>Use current filters</button>
+            <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-fm-delete" hidden>Delete</button>
+          </div>
+          <div class="modal-footer-right">
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-fm-cancel">Cancel</button>
+            <button type="submit" class="btn btn-sm btn-primary" id="btn-fm-save">Save mode</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="./app.js?v=20261110_02"></script>
 </body>
