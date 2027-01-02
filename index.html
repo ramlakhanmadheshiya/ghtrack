@@ -194,6 +194,7 @@
             <div id="dd-status"></div>
             <div id="dd-role"></div>
             <div id="dd-repo"></div>
+            <div id="dd-note"></div>
             <div class="filter-search">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.75"/><path d="M10.6 10.6L14 14" stroke-linecap="round"/></svg>
               <input id="filter-text" type="search" placeholder="Search titles, repos or #number" autocomplete="off" aria-label="Search results" />
@@ -457,6 +458,45 @@
           <button type="button" class="btn btn-sm btn-ghost" id="btn-test-token">Test</button>
           <button type="button" class="btn btn-sm btn-primary" id="btn-save-token">Save</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Note & Tag Popover (shared single instance, never clipped) -->
+  <div class="note-pop" id="note-pop" role="dialog" aria-label="Personal note and tags" hidden>
+    <div class="note-pop-head">
+      <span class="note-pop-ref" id="note-pop-ref"></span>
+      <button type="button" class="note-pop-x" id="note-pop-close" aria-label="Close">✕</button>
+    </div>
+    <div class="note-pop-stale" id="note-pop-stale" hidden>
+      <span>Updated on GitHub since your note.</span>
+      <button type="button" id="note-pop-ack">Mark seen</button>
+    </div>
+    <div class="note-section-label">
+      <span>Tags</span>
+      <button type="button" class="note-add-tag-toggle" id="note-add-tag-toggle">+ New tag</button>
+    </div>
+    <div class="note-tags" id="note-tags" role="group" aria-label="Tags"></div>
+    <form class="note-new-tag" id="note-new-tag-form" autocomplete="off" hidden>
+      <input id="note-new-tag-name" type="text" maxlength="24" placeholder="Tag name (e.g. Chris, Rebase)" aria-label="New tag name" />
+      <div class="note-new-tag-row">
+        <div class="note-color-picks" id="note-color-picks" role="radiogroup" aria-label="Tag color"></div>
+        <div class="note-new-tag-acts">
+          <button type="button" class="btn btn-sm btn-ghost" id="note-new-tag-cancel">Cancel</button>
+          <button type="submit" class="btn btn-sm btn-primary">Add</button>
+        </div>
+      </div>
+    </form>
+    <div class="note-section-label">
+      <span>Note</span>
+      <span class="note-char" id="note-char"></span>
+    </div>
+    <textarea id="note-input" class="note-textarea" rows="3" maxlength="400" placeholder="Add a reminder, e.g. Waiting for Chris approval or fix Windows test…" aria-label="Personal note"></textarea>
+    <div class="note-pop-foot">
+      <span class="note-saved-state" id="note-saved-state"></span>
+      <div class="note-pop-foot-r">
+        <button type="button" class="btn btn-sm btn-danger-ghost" id="note-btn-clear" hidden>Clear</button>
+        <button type="button" class="btn btn-sm btn-primary" id="note-btn-done">Done</button>
       </div>
     </div>
   </div>

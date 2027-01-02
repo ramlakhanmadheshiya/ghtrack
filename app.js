@@ -666,7 +666,7 @@
     viewMode: "feed",
     dateRange: "30d",          // all | 1d | 7d | 30d | 90d | 1y | y2024 … (30 days loads first)
     heatYear: "recent",        // recent | 2024 …
-    filters: { kind: "all", status: "all", role: "all", repo: "all", text: "" },
+    filters: { kind: "all", status: "all", role: "all", repo: "all", note: "all", text: "" },
     expandedPreviews: new Set(),
     linkCache: new Map(),
     feedCommented: new Set(),  // same, found in their recent activity feed (search can lag)
@@ -743,7 +743,25 @@
     ddStatus: $("dd-status"),
     ddRole: $("dd-role"),
     ddRepo: $("dd-repo"),
+    ddNote: $("dd-note"),
     filterText: $("filter-text"),
+
+    notePop: $("note-pop"),
+    notePopRef: $("note-pop-ref"),
+    notePopClose: $("note-pop-close"),
+    notePopStale: $("note-pop-stale"),
+    notePopAck: $("note-pop-ack"),
+    noteAddTagToggle: $("note-add-tag-toggle"),
+    noteTags: $("note-tags"),
+    noteNewTagForm: $("note-new-tag-form"),
+    noteNewTagName: $("note-new-tag-name"),
+    noteColorPicks: $("note-color-picks"),
+    noteNewTagCancel: $("note-new-tag-cancel"),
+    noteChar: $("note-char"),
+    noteInput: $("note-input"),
+    noteSavedState: $("note-saved-state"),
+    noteBtnClear: $("note-btn-clear"),
+    noteBtnDone: $("note-btn-done"),
     clearFilters: $("clear-filters"),
 
     pagerCount: $("pager-count"),
@@ -2195,7 +2213,432 @@
     pageSizeDd.set({ options: sizes.map((n) => ({ value: n, label: `${n} per page`, short: String(n) })), value: state.pageSize });
   }
   const repoDd = createDropdown(dom.ddRepo, { label: "Repo", searchable: true, onChange: (v) => { state.filters.repo = v; onFiltersChanged(); } });
+  const noteDd = createDropdown(dom.ddNote, { label: "Note", onChange: (v) => { state.filters.note = v; onFiltersChanged(); } });
   yearDd.root.classList.add("year-dd");
+
+  // ── Personal Notes & Multi-Tag System (localStorage, auto-save) ────
+  const NOTE_KEY = "notes";
+  const CUSTOM_TAGS_KEY = "custom_tags";
+  const DEFAULT_NOTE_TAGS = [
+    { key: "changes", label: "Changes needed", short: "Changes", dot: "var(--closed)", builtin: true },
+    { key: "waiting", label: "Waiting on review", short: "Waiting", dot: "var(--warn)", builtin: true },
+    { key: "blocked", label: "Blocked", short: "Blocked", dot: "var(--draft)", builtin: true },
+    { key: "ready", label: "Ready / follow up", short: "Ready", dot: "var(--open)", builtin: true },
+  ];
+  const NOTE_COLOR_CHOICES = [
+    { name: "Red", value: "var(--closed)" },
+    { name: "Amber", value: "var(--warn)" },
+    { name: "Green", value: "var(--open)" },
+    { name: "Blue", value: "var(--s1)" },
+    { name: "Purple", value: "var(--merged)" },
+    { name: "Gray", value: "var(--draft)" },
+  ];
+  const ICON_NOTE = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2.5h10a1 1 0 011 1v6.2L10.2 13.5H3a1 1 0 01-1-1v-9a1 1 0 011-1z"/><path d="M10 13.5V10h3.5M5 6h6M5 8.5h3.5"/></svg>`;
+  const ICON_NOTE_GLYPH = `<svg class="note-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 4.5h10M3 8h10M3 11.5h6"/></svg>`;
+
+  let customTagsCache = null;
+  function loadCustomTags() {
+    if (customTagsCache) return customTagsCache;
+    try {
+      const arr = JSON.parse(prefGet(CUSTOM_TAGS_KEY, "[]"));
+      customTagsCache = Array.isArray(arr)
+        ? arr.filter((t) => t && t.key && t.label && !DEFAULT_NOTE_TAGS.some((d) => d.key === t.key))
+        : [];
+    } catch {
+      customTagsCache = [];
+    }
+    return customTagsCache;
+  }
+  function saveCustomTags() {
+    prefSet(CUSTOM_TAGS_KEY, JSON.stringify(loadCustomTags()));
+  }
+  function allNoteTags() {
+    return [...DEFAULT_NOTE_TAGS, ...loadCustomTags().map((t) => ({ ...t, short: t.short || t.label, builtin: false }))];
+  }
+  function findNoteTag(key) {
+    return allNoteTags().find((t) => t.key === key) || null;
+  }
+  function addCustomTag(label, dot) {
+    const clean = String(label || "").trim().slice(0, 24);
+    if (!clean) return null;
+    const existing = allNoteTags().find((t) => t.label.toLowerCase() === clean.toLowerCase());
+    if (existing) return existing;
+    const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "tag";
+    let key = `c-${slug}`;
+    let i = 2;
+    while (findNoteTag(key)) key = `c-${slug}-${i++}`;
+    const validColor = NOTE_COLOR_CHOICES.some((c) => c.value === dot) ? dot : NOTE_COLOR_CHOICES[3].value;
+    const tag = { key, label: clean, short: clean, dot: validColor, builtin: false };
+    loadCustomTags().push(tag);
+    saveCustomTags();
+    return tag;
+  }
+  function deleteCustomTag(key) {
+    const tags = loadCustomTags();
+    const idx = tags.findIndex((t) => t.key === key);
+    if (idx < 0) return false;
+    tags.splice(idx, 1);
+    saveCustomTags();
+    // Cleanly remove deleted tag from every saved note
+    const notes = loadNotes();
+    let changed = false;
+    for (const [id, rec] of Object.entries(notes)) {
+      const list = normalizeNoteTags(rec);
+      if (list.includes(key)) {
+        const next = list.filter((k) => k !== key);
+        if (!next.length && !(rec.text || "").trim()) delete notes[id];
+        else notes[id] = { tags: next, text: rec.text || "", savedAt: rec.savedAt || Date.now(), ghUpdatedAt: rec.ghUpdatedAt || "" };
+        changed = true;
+      }
+    }
+    if (changed) saveNotes();
+    if (state.filters.note === key) state.filters.note = "all";
+    return true;
+  }
+
+  function normalizeNoteTags(rec) {
+    if (!rec) return [];
+    if (Array.isArray(rec.tags)) return rec.tags.filter((k) => Boolean(findNoteTag(k)));
+    if (rec.tag && findNoteTag(rec.tag)) return [rec.tag];
+    return [];
+  }
+
+  let notesCache = null;
+  function loadNotes() {
+    if (notesCache) return notesCache;
+    try {
+      const parsed = JSON.parse(prefGet(NOTE_KEY, "{}"));
+      notesCache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      notesCache = {};
+    }
+    return notesCache;
+  }
+  function saveNotes() {
+    prefSet(NOTE_KEY, JSON.stringify(loadNotes()));
+  }
+  function getNote(id) {
+    const raw = loadNotes()[id];
+    if (!raw) return null;
+    const tags = normalizeNoteTags(raw);
+    const text = String(raw.text || "").trim();
+    if (!tags.length && !text) return null;
+    return { tags, text, savedAt: raw.savedAt || 0, ghUpdatedAt: raw.ghUpdatedAt || "" };
+  }
+  function setNote(id, tagsArr, text, ghUpdatedAt) {
+    const notes = loadNotes();
+    const seen = new Set();
+    const cleanTags = (tagsArr || []).filter((k) => {
+      if (!findNoteTag(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    const cleanText = String(text || "").trim().slice(0, 400);
+    if (!cleanTags.length && !cleanText) {
+      delete notes[id];
+    } else {
+      notes[id] = { tags: cleanTags, text: cleanText, savedAt: Date.now(), ghUpdatedAt: ghUpdatedAt || "" };
+    }
+    saveNotes();
+  }
+  function clearNote(id) {
+    delete loadNotes()[id];
+    saveNotes();
+  }
+  function isNoteStale(item, note) {
+    return Boolean(note && note.ghUpdatedAt && item?.updatedAt && item.updatedAt > note.ghUpdatedAt);
+  }
+  function matchesNoteFilter(item, noteFilter) {
+    if (!noteFilter || noteFilter === "all") return true;
+    const n = getNote(item.id);
+    if (noteFilter === "any") return Boolean(n);
+    return Boolean(n && n.tags.includes(noteFilter));
+  }
+  function noteBtnContent(item) {
+    const n = getNote(item.id);
+    if (!n) return { cls: "btn-note-toggle", style: "", html: ICON_NOTE, title: "Add personal note or tags" };
+    const firstTag = n.tags.length ? findNoteTag(n.tags[0]) : null;
+    const extraCount = n.tags.length > 1 ? n.tags.length - 1 : 0;
+    const stale = isNoteStale(item, n);
+    const label = firstTag ? firstTag.short : n.text.replace(/\s+/g, " ");
+    const tipParts = [];
+    if (n.tags.length) tipParts.push(n.tags.map((k) => findNoteTag(k)?.label).filter(Boolean).join(", "));
+    if (n.text) tipParts.push(n.text);
+    if (stale) tipParts.push("Updated on GitHub since your note");
+    const hasGlyph = Boolean(firstTag && n.text);
+    return {
+      cls: `btn-note-toggle has-note${firstTag ? " has-tag" : ""}${stale ? " is-stale" : ""}`,
+      style: firstTag ? `--note-c:${firstTag.dot}` : "",
+      html: `<span class="note-dot"></span><span class="note-lbl">${escapeHtml(label)}</span>${extraCount ? `<span class="note-more">+${extraCount}</span>` : ""}${hasGlyph ? ICON_NOTE_GLYPH : ""}`,
+      title: tipParts.join(" — "),
+    };
+  }
+  function noteBtnHtml(item) {
+    const info = noteBtnContent(item);
+    return `<button type="button" class="${info.cls}"${info.style ? ` style="${info.style}"` : ""} aria-label="${escapeHtml(info.title)}" title="${escapeHtml(info.title)}" aria-expanded="false">${info.html}</button>`;
+  }
+  function refreshNoteBtn(item) {
+    const btn = dom.listContainer.querySelector(`.item-row[data-id="${CSS.escape(item.id)}"] .btn-note-toggle`);
+    if (!btn) return;
+    const info = noteBtnContent(item);
+    btn.className = info.cls;
+    if (info.style) btn.setAttribute("style", info.style);
+    else btn.removeAttribute("style");
+    btn.innerHTML = info.html;
+    btn.title = info.title;
+    btn.setAttribute("aria-label", info.title);
+  }
+
+  let activeNoteCtx = null; // { item, btn, draftTags: [], newTagColor: string }
+  let noteSaveTimer = null;
+
+  function updateNoteCharCount() {
+    if (!dom.noteChar || !dom.noteInput) return;
+    const len = dom.noteInput.value.length;
+    dom.noteChar.textContent = len > 0 ? `${len}/400` : "";
+  }
+
+  function showNoteSavedState(msg, ok = true) {
+    if (!dom.noteSavedState) return;
+    dom.noteSavedState.textContent = msg;
+    dom.noteSavedState.classList.toggle("ok", ok);
+  }
+
+  function persistActiveNote({ ack = false, msg = "Saved" } = {}) {
+    if (!activeNoteCtx) return;
+    clearTimeout(noteSaveTimer);
+    noteSaveTimer = null;
+    const { item, draftTags } = activeNoteCtx;
+    const existing = getNote(item.id);
+    // Keep previous ghUpdatedAt when editing unless explicitly acknowledged or creating fresh
+    const ghAt = ack || !existing ? item.updatedAt : existing.ghUpdatedAt || item.updatedAt;
+    setNote(item.id, draftTags, dom.noteInput.value, ghAt);
+    const saved = getNote(item.id);
+    dom.noteBtnClear.hidden = !saved;
+    dom.notePopStale.hidden = !isNoteStale(item, saved);
+    refreshNoteBtn(item);
+    showNoteSavedState(saved ? msg : "", Boolean(saved));
+    if (state.filters.note && state.filters.note !== "all") renderAll();
+    else renderFilterControls();
+    positionNotePopover();
+  }
+
+  function renderNoteTagButtons() {
+    if (!dom.noteTags) return;
+    const selected = new Set(activeNoteCtx?.draftTags || []);
+    dom.noteTags.innerHTML = allNoteTags()
+      .map((t) => {
+        const on = selected.has(t.key);
+        const del = t.builtin
+          ? ""
+          : `<button type="button" class="note-tag-del" data-note-tag-del="${escapeHtml(t.key)}" aria-label="Delete tag ${escapeHtml(t.label)}" title="Delete custom tag">✕</button>`;
+        return `<span class="note-tag-wrap${on ? " is-on" : ""}${t.builtin ? "" : " has-del"}" style="--tag-c:${t.dot}">
+          <button type="button" class="note-tag-btn" data-note-tag="${escapeHtml(t.key)}" aria-pressed="${on}"><i></i>${escapeHtml(t.label)}</button>${del}
+        </span>`;
+      })
+      .join("");
+  }
+
+  function renderNoteColorPicker() {
+    if (!dom.noteColorPicks) return;
+    const cur = activeNoteCtx?.newTagColor || NOTE_COLOR_CHOICES[3].value;
+    dom.noteColorPicks.innerHTML = NOTE_COLOR_CHOICES.map(
+      (c) => `<button type="button" class="note-color-dot" data-note-color="${c.value}" style="--dot-c:${c.value}" role="radio" aria-checked="${cur === c.value}" aria-label="${c.name}" title="${c.name}"></button>`
+    ).join("");
+  }
+
+  function positionNotePopover() {
+    if (!activeNoteCtx || dom.notePop.hidden) return;
+    const r = activeNoteCtx.btn.getBoundingClientRect();
+    if (!r.width && !r.height) return closeNotePopover();
+    const pop = dom.notePop;
+    const pw = pop.offsetWidth || 344;
+    const ph = pop.offsetHeight || 260;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = r.right - pw;
+    left = Math.max(12, Math.min(vw - pw - 12, left));
+    let top = r.bottom + 8;
+    if (top + ph > vh - 12 && r.top - ph - 8 >= 12) top = r.top - ph - 8;
+    else if (top + ph > vh - 12) top = Math.max(12, vh - ph - 12);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function openNotePopover(item, btn) {
+    if (activeNoteCtx && activeNoteCtx.btn === btn && !dom.notePop.hidden) {
+      return closeNotePopover();
+    }
+    if (activeNoteCtx) closeNotePopover();
+    closeFocusMenu();
+    closeThemeMenu();
+    for (const d of openDropdowns) d.close();
+
+    const existing = getNote(item.id);
+    activeNoteCtx = {
+      item,
+      btn,
+      draftTags: existing ? [...existing.tags] : [],
+      newTagColor: NOTE_COLOR_CHOICES[3].value,
+    };
+    btn.setAttribute("aria-expanded", "true");
+    dom.notePopRef.textContent = `${item.repo}#${item.number}`;
+    dom.noteInput.value = existing?.text || "";
+    dom.noteBtnClear.hidden = !existing;
+    dom.notePopStale.hidden = !isNoteStale(item, existing);
+    if (dom.noteNewTagForm) dom.noteNewTagForm.hidden = true;
+    if (dom.noteAddTagToggle) dom.noteAddTagToggle.textContent = "+ New tag";
+    updateNoteCharCount();
+    showNoteSavedState(existing?.savedAt ? `Saved ${timeAgo(new Date(existing.savedAt).toISOString())}` : "Auto-saves locally", false);
+    renderNoteTagButtons();
+    renderNoteColorPicker();
+    dom.notePop.hidden = false;
+    positionNotePopover();
+    setTimeout(() => dom.noteInput.focus(), 0);
+  }
+
+  function closeNotePopover() {
+    if (!activeNoteCtx) return;
+    if (noteSaveTimer) {
+      persistActiveNote({ msg: "Saved" });
+    }
+    if (activeNoteCtx.btn) activeNoteCtx.btn.setAttribute("aria-expanded", "false");
+    activeNoteCtx = null;
+    if (dom.notePop) dom.notePop.hidden = true;
+    if (dom.noteNewTagForm) dom.noteNewTagForm.hidden = true;
+  }
+
+  // Stop clicks inside the popover from bubbling to document click-outside handler!
+  dom.notePop?.addEventListener("click", (e) => e.stopPropagation());
+
+  dom.noteTags?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const delBtn = e.target.closest("[data-note-tag-del]");
+    if (delBtn && activeNoteCtx) {
+      const key = delBtn.dataset.noteTagDel;
+      const tag = findNoteTag(key);
+      if (deleteCustomTag(key)) {
+        activeNoteCtx.draftTags = activeNoteCtx.draftTags.filter((k) => k !== key);
+        renderNoteTagButtons();
+        // Refresh all visible row note buttons since other rows may have used this custom tag
+        for (const it of state.itemsMap.values()) refreshNoteBtn(it);
+        renderAll();
+        positionNotePopover();
+        if (tag) showToast(`Removed tag "${tag.label}"`, 1500);
+      }
+      return;
+    }
+    const b = e.target.closest("[data-note-tag]");
+    if (!b || !activeNoteCtx) return;
+    const key = b.dataset.noteTag;
+    const idx = activeNoteCtx.draftTags.indexOf(key);
+    if (idx >= 0) activeNoteCtx.draftTags.splice(idx, 1);
+    else activeNoteCtx.draftTags.push(key);
+    renderNoteTagButtons();
+    persistActiveNote({ msg: "Saved" });
+  });
+
+  dom.noteAddTagToggle?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!dom.noteNewTagForm) return;
+    const opening = dom.noteNewTagForm.hidden;
+    dom.noteNewTagForm.hidden = !opening;
+    dom.noteAddTagToggle.textContent = opening ? "Hide" : "+ New tag";
+    if (opening) {
+      dom.noteNewTagName.value = "";
+      renderNoteColorPicker();
+      setTimeout(() => dom.noteNewTagName.focus(), 0);
+    }
+    positionNotePopover();
+  });
+
+  dom.noteColorPicks?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const dot = e.target.closest("[data-note-color]");
+    if (!dot || !activeNoteCtx) return;
+    activeNoteCtx.newTagColor = dot.dataset.noteColor;
+    renderNoteColorPicker();
+  });
+
+  dom.noteNewTagCancel?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (dom.noteNewTagForm) dom.noteNewTagForm.hidden = true;
+    if (dom.noteAddTagToggle) dom.noteAddTagToggle.textContent = "+ New tag";
+    positionNotePopover();
+  });
+
+  dom.noteNewTagForm?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!activeNoteCtx) return;
+    const name = dom.noteNewTagName.value.trim();
+    if (!name) {
+      dom.noteNewTagName.focus();
+      return;
+    }
+    const tag = addCustomTag(name, activeNoteCtx.newTagColor);
+    if (!tag) return;
+    if (!activeNoteCtx.draftTags.includes(tag.key)) activeNoteCtx.draftTags.push(tag.key);
+    dom.noteNewTagName.value = "";
+    dom.noteNewTagForm.hidden = true;
+    if (dom.noteAddTagToggle) dom.noteAddTagToggle.textContent = "+ New tag";
+    renderNoteTagButtons();
+    persistActiveNote({ msg: `Added "${tag.label}"` });
+  });
+
+  dom.noteInput?.addEventListener("input", () => {
+    updateNoteCharCount();
+    if (!activeNoteCtx) return;
+    showNoteSavedState("Saving…", false);
+    clearTimeout(noteSaveTimer);
+    noteSaveTimer = setTimeout(() => persistActiveNote({ msg: "Saved" }), 300);
+  });
+
+  dom.noteInput?.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (noteSaveTimer) persistActiveNote({ msg: "Saved" });
+      closeNotePopover();
+    }
+  });
+
+  dom.noteBtnClear?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!activeNoteCtx) return;
+    clearTimeout(noteSaveTimer);
+    noteSaveTimer = null;
+    const { item } = activeNoteCtx;
+    clearNote(item.id);
+    activeNoteCtx.draftTags = [];
+    dom.noteInput.value = "";
+    dom.noteBtnClear.hidden = true;
+    dom.notePopStale.hidden = true;
+    updateNoteCharCount();
+    renderNoteTagButtons();
+    refreshNoteBtn(item);
+    showNoteSavedState("Cleared", false);
+    if (state.filters.note && state.filters.note !== "all") renderAll();
+    else renderFilterControls();
+    positionNotePopover();
+  });
+
+  dom.notePopAck?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!activeNoteCtx) return;
+    persistActiveNote({ ack: true, msg: "Marked seen" });
+  });
+
+  dom.notePopClose?.addEventListener("click", closeNotePopover);
+  dom.noteBtnDone?.addEventListener("click", closeNotePopover);
+  document.addEventListener("click", (e) => {
+    if (!activeNoteCtx || dom.notePop.hidden) return;
+    if (!e.target.isConnected) return;
+    if (!dom.notePop.contains(e.target) && !e.target.closest(".btn-note-toggle")) {
+      closeNotePopover();
+    }
+  });
+  window.addEventListener("resize", () => { if (!dom.notePop.hidden) positionNotePopover(); });
+  window.addEventListener("scroll", () => { if (!dom.notePop.hidden) positionNotePopover(); }, { passive: true });
 
   // ── Filters ─────────────────────────────────────────────────────────
   const ROLE_TEXT = { created: "Created", assigned: "Assigned", reviewed: "Reviewed", commented: "Commented", other: "Mentioned / other" };
@@ -2212,6 +2655,7 @@
     if (skip !== "status" && f.status !== "all" && i.status !== f.status) return false;
     if (skip !== "role" && f.role !== "all" && !hasRole(i, f.role)) return false;
     if (skip !== "repo" && f.repo !== "all" && i.repo.toLowerCase() !== f.repo.toLowerCase()) return false;
+    if (skip !== "note" && !matchesNoteFilter(i, f.note)) return false;
     return true;
   }
 
@@ -2278,11 +2722,32 @@
       value: f.repo,
       defaultValue: "all",
     });
-    dom.clearFilters.hidden = !(f.kind !== "all" || f.status !== "all" || f.role !== "all" || f.repo !== "all" || f.text);
+
+    const forNote = facet("note");
+    const notedCount = forNote.filter((i) => Boolean(getNote(i.id))).length;
+    const allTags = allNoteTags();
+    noteDd.set({
+      options: [
+        { value: "all", label: "All notes", short: "All", count: forNote.length },
+        { value: "any", label: "Has note / tag", short: "Noted", count: notedCount },
+        { sep: true },
+        ...allTags.map((t) => ({
+          value: t.key,
+          label: t.label,
+          short: t.short,
+          dot: t.dot,
+          count: forNote.filter((i) => Boolean(getNote(i.id)?.tags.includes(t.key))).length,
+        })),
+      ],
+      value: f.note || "all",
+      defaultValue: "all",
+    });
+
+    dom.clearFilters.hidden = !(f.kind !== "all" || f.status !== "all" || f.role !== "all" || f.repo !== "all" || (f.note && f.note !== "all") || f.text);
   }
 
   dom.clearFilters.addEventListener("click", () => {
-    Object.assign(state.filters, { kind: "all", status: "all", role: "all", repo: "all", text: "" });
+    Object.assign(state.filters, { kind: "all", status: "all", role: "all", repo: "all", note: "all", text: "" });
     dom.filterText.value = "";
     onFiltersChanged();
   });
@@ -2294,6 +2759,7 @@
     if (f.status !== "all") items = items.filter((i) => i.status === f.status);
     if (f.role !== "all") items = items.filter((i) => hasRole(i, f.role));
     if (f.repo !== "all") items = items.filter((i) => i.repo.toLowerCase() === f.repo.toLowerCase());
+    if (f.note && f.note !== "all") items = items.filter((i) => matchesNoteFilter(i, f.note));
     const q = f.text.toLowerCase().trim();
     if (q) {
       const num = q.replace(/^#/, "");
@@ -2504,6 +2970,7 @@
         </div>
         <div class="row-right">
           <span class="time-ago" title="Updated ${escapeHtml(new Date(item.updatedAt).toLocaleString())}">${timeAgo(item.updatedAt)}</span>
+          ${noteBtnHtml(item)}
           <button type="button" class="btn-preview-toggle ${isExpanded ? "expanded" : ""}" aria-expanded="${isExpanded}">Preview ${ICON_CHEVRON}</button>
         </div>
       </div>
@@ -2517,6 +2984,11 @@
         </div>
         <div class="preview-body"></div>
       </div>`;
+    const noteBtn = row.querySelector(".btn-note-toggle");
+    noteBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openNotePopover(item, noteBtn);
+    });
     const previewBtn = row.querySelector(".btn-preview-toggle");
     const drawer = row.querySelector(".preview-drawer");
     const body = row.querySelector(".preview-body");
@@ -3591,6 +4063,7 @@
     const status = allowedStatuses.includes(f.status) ? f.status : "all";
     const role = ["all", ...REL_ORDER].includes(f.role) ? f.role : "all";
     const repo = (f.repo || "").trim() || "all";
+    const note = ["all", "any", ...allNoteTags().map((t) => t.key)].includes(f.note) ? f.note : "all";
     const text = (f.text || "").trim();
     const dateRange = m.dateRange && (RANGE_DAYS[m.dateRange] || m.dateRange === "all" || /^y\d{4}$/.test(m.dateRange)) ? m.dateRange : "all";
     const viewMode = m.viewMode === "analytics" ? "analytics" : "feed";
@@ -3603,7 +4076,7 @@
       viewMode,
       pageSize,
       freshOnApply: m.freshOnApply !== false,
-      filters: { kind, status, role, repo, text },
+      filters: { kind, status, role, repo, note, text },
     };
   }
 
@@ -3848,7 +4321,7 @@
     state.focusFetchDone = false;
     state.focusPrefetchLabel = "";
     if (state.login) {
-      Object.assign(state.filters, { kind: "all", status: "all", role: "all", repo: "all", text: "" });
+      Object.assign(state.filters, { kind: "all", status: "all", role: "all", repo: "all", note: "all", text: "" });
       dom.filterText.value = "";
       state.dateRange = "30d";
       state.currentPage = 1;
@@ -4245,6 +4718,7 @@
     if (e.key === "Escape") {
       closeThemeMenu();
       closeFocusMenu();
+      closeNotePopover();
       if (dom.modalFocus && !dom.modalFocus.hidden) closeFocusModal();
       if (dom.modalToken && !dom.modalToken.hidden) closeTokenModal();
       for (const d of openDropdowns) d.close();
